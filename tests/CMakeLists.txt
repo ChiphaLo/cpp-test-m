@@ -11,5 +11,7 @@ file(GLOB E2E_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/e2e/*.cpp)
 if(E2E_SOURCES)
     add_executable(miaospeed_e2e_tests ${E2E_SOURCES})
     target_link_libraries(miaospeed_e2e_tests PRIVATE miaospeed_lib GTest::gtest_main)
+    target_compile_definitions(miaospeed_e2e_tests PRIVATE
+        MIAOSPEED_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     gtest_discover_tests(miaospeed_e2e_tests DISCOVERY_TIMEOUT 60 PROPERTIES LABELS e2e TIMEOUT 120)
 endif()
