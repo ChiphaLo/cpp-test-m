@@ -780,7 +780,7 @@ OutboundPtr make_outbound(const YAML::Node& node, std::string& err) {
     }
     if (!err.empty()) return nullptr;
     // Not implemented natively: try the mihomo sidecar.
-    if (auto side = make_sidecar_outbound(node, err)) return side;
+    if (auto side = make_sidecar_outbound(node, err)) return finish(std::move(side));
     if (err.empty()) err = "unsupported proxy type \"" + type + "\" (configure -mihomo to enable it)";
     return nullptr;
 }
