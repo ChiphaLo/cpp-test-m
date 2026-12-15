@@ -1,0 +1,97 @@
+// HTTP/1.1 client over arbitrary dialers (vendors.RequestUnsafe & co).
+#pragma once
+
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "net/stream.hpp"
+#include "net/url.hpp"
+
+namespace ms::net {
+
+// Dials "host:port" for the given network (a proxy vendor or the system).
+using Dialer = std::function<StreamPtr(const std::string& host, std::uint16_t port, Network, Deadline)>;
+
+Dialer system_dialer();
+
+using HeaderList = std::vector<std::pair<std::string, std::string>>;
+
+struct HttpRequest {
+    std::string method = "GET";
+    std::string url;
+    HeaderList headers;
+    std::vector<std::pair<std::string, std::string>> cookies;
+    std::string body;
+    bool no_redirect = false;
+    Network network = Network::Tcp;
+    std::string sni;  // TLS ServerName override
+};
+
+struct Cookie {
+    std::string name, value, path, domain, raw_expires, raw;
+    int max_age = 0;
+    bool secure = false, http_only = false;
+};
+
+struct HttpResponse {
+    int status_code = 0;
+    std::string status;  // "200 OK"
+    std::string proto;   // "HTTP/1.1"
+    HeaderList headers;  // canonicalised keys, in arrival order
+    std::string body;
+    std::vector<std::string> redirects;
+    std::string final_url;
+
+    std::string header(const std::string& name) const;
+    std::vector<std::string> header_values(const std::string& name) const;
+    std::vector<Cookie> cookies() const;
+};
+
+std::string canonical_header_key(const std::string& k);
+
+// A single HTTP exchange on an open connection, with incremental body reads
+// (used by the speed test).
+class HttpConnection {
+public:
+    explicit HttpConnection(StreamPtr s) : s_(std::move(s)) {}
+
+    void write_request(const std::string& method, const Url& u, const HeaderList& headers, const std::string& body,
+                       Deadline dl, bool chunked_body = false);
+    // Parses the status line and headers. Returns false if the connection
+    // closed before any byte arrived.
+    bool read_head(HttpResponse& resp, Deadline dl, bool head_request = false);
+    // Reads up to n body bytes; 0 = end of body.
+    std::size_t read_body(void* buf, std::size_t n, Deadline dl);
+    std::string read_body_all(Deadline dl, std::size_t limit = 64u << 20);
+    // Writes one chunk of a chunked request body ("" terminates).
+    void write_chunk(const void* data, std::size_t n, Deadline dl);
+
+    Stream& stream() { return *s_; }
+    // Bytes already received but not consumed (e.g. the first response byte).
+    bool has_buffered() const { return pos_ < buf_.size(); }
+
+private:
+    bool fill(Deadline dl);
+    std::string read_line(Deadline dl);
+
+    StreamPtr s_;
+    std::string buf_;
+    std::size_t pos_ = 0;
+    // body framing
+    enum class Framing { Length, Chunked, Close, None } framing_ = Framing::None;
+    std::uint64_t remaining_ = 0;
+    bool chunk_done_ = false;
+};
+
+// Opens a connection to the URL's host (TLS for https), honouring sni.
+StreamPtr open_http_stream(const Dialer& dial, const Url& u, Network network, const std::string& sni, Deadline dl);
+
+// Full request with redirect handling (max 64 recorded redirects, Go's
+// CheckRedirect in vendors/commons.go). Throws NetError on failure.
+HttpResponse http_request(const Dialer& dial, HttpRequest req, Deadline dl, std::size_t max_body = 64u << 20);
+
+}  // namespace ms::net

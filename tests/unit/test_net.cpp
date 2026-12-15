@@ -1,0 +1,238 @@
+#include <gtest/gtest.h>
+
+#include "core/challenge.hpp"
+#include "net/dns.hpp"
+#include "net/http.hpp"
+#include "net/url.hpp"
+#include "test_util.hpp"
+#include "vendors/outbound.hpp"
+#include "vendors/vendor.hpp"
+
+using namespace ms;
+using testsupport::TestServer;
+
+namespace {
+std::string hex(const std::string& s) {
+    static const char* h = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : s) {
+        o.push_back(h[c >> 4]);
+        o.push_back(h[c & 15]);
+    }
+    return o;
+}
+}  // namespace
+
+TEST(Url, ParseAndQuery) {
+    auto u = net::Url::parse("https://user@example.com:8443/a%20b?x=1#frag");
+    ASSERT_TRUE(u);
+    EXPECT_EQ(u->scheme, "https");
+    EXPECT_EQ(u->host, "example.com");
+    EXPECT_EQ(u->port_or_default(), 8443);
+    EXPECT_EQ(u->query, "x=1");
+    auto v6 = net::Url::parse("http://[::1]/");
+    ASSERT_TRUE(v6);
+    EXPECT_EQ(v6->host, "::1");
+    EXPECT_EQ(v6->port_or_default(), 80);
+    EXPECT_EQ(net::join_host_port("::1", 80), "[::1]:80");
+}
+
+TEST(Http, ChunkedBodyAndRedirect) {
+    TestServer srv([](net::Stream& s) {
+        std::string head = testsupport::read_http_head(s);
+        auto dl = net::after_ms(2000);
+        if (head.rfind("GET /start", 0) == 0) {
+            s.write_all(std::string("HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"), dl);
+        } else {
+            EXPECT_NE(head.find("User-Agent: Go-http-client/1.1"), std::string::npos);
+            s.write_all(std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: a=b; Path=/\r\n\r\n"
+                                    "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+                        dl);
+        }
+    });
+    net::HttpRequest req;
+    req.url = "http://127.0.0.1:" + std::to_string(srv.port()) + "/start";
+    auto resp = net::http_request(net::system_dialer(), req, net::after_ms(5000));
+    EXPECT_EQ(resp.status_code, 200);
+    EXPECT_EQ(resp.body, "hello world");
+    ASSERT_EQ(resp.redirects.size(), 1u);
+    auto cookies = resp.cookies();
+    ASSERT_EQ(cookies.size(), 1u);
+    EXPECT_EQ(cookies[0].name, "a");
+}
+
+TEST(Shadowsocks, KeyDerivation) {
+    EXPECT_EQ(hex(vendors::ss::evp_bytes_to_key("password", 16)), "5f4dcc3b5aa765d61d8327deb882cf99");
+    // RFC 5869-style check that HKDF-SHA1 is wired up (length and determinism).
+    auto a = vendors::ss::hkdf_sha1("k", "salt", "ss-subkey", 32);
+    EXPECT_EQ(a.size(), 32u);
+    EXPECT_EQ(a, vendors::ss::hkdf_sha1("k", "salt", "ss-subkey", 32));
+}
+
+TEST(Shadowsocks, UdpPacketRoundTrip) {
+    for (const char* m : {"aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"}) {
+        vendors::ss::CipherInfo ci;
+        ASSERT_TRUE(vendors::ss::cipher_info(m, ci));
+        std::string key = vendors::ss::evp_bytes_to_key("pw", ci.key_len);
+        std::string pkt = vendors::ss::seal_packet(m, key, "payload");
+        std::string out;
+        ASSERT_TRUE(vendors::ss::open_packet(m, key, pkt, out)) << m;
+        EXPECT_EQ(out, "payload");
+        pkt.back() ^= 1;
+        EXPECT_FALSE(vendors::ss::open_packet(m, key, pkt, out));
+    }
+}
+
+// A Shadowsocks server built from the same primitives: reads the target
+// address, then echoes everything back.
+TEST(Shadowsocks, TcpThroughOutbound) {
+    const std::string method = "chacha20-ietf-poly1305";
+    const std::string key = vendors::ss::evp_bytes_to_key("secret", 32);
+    std::string seen_host;
+    std::uint16_t seen_port = 0;
+    TestServer srv([&](net::Stream& raw) {
+        struct Borrow final : net::Stream {
+            net::Stream& r;
+            explicit Borrow(net::Stream& s) : r(s) {}
+            std::size_t read_some(void* b, std::size_t n, net::Deadline d) override { return r.read_some(b, n, d); }
+            void write_all(const void* b, std::size_t n, net::Deadline d) override { r.write_all(b, n, d); }
+            void close() override {}
+        };
+        auto s = vendors::ss::wrap_stream(std::make_unique<Borrow>(raw), method, key);
+        auto dl = net::after_ms(5000);
+        std::string buf(4096, '\0');
+        std::string got;
+        std::size_t off = 0;
+        while (!vendors::parse_socks_addr(got, off = 0, seen_host, seen_port)) {
+            std::size_t n = s->read_some(buf.data(), buf.size(), dl);
+            if (n == 0) return;
+            got.append(buf, 0, n);
+        }
+        std::string rest = got.substr(off);
+        if (!rest.empty()) s->write_all(rest, dl);
+        for (;;) {
+            std::size_t n = s->read_some(buf.data(), buf.size(), dl);
+            if (n == 0) return;
+            s->write_all(buf.data(), n, dl);
+        }
+    });
+    YAML::Node node = YAML::Load("{name: n1, type: ss, server: 127.0.0.1, port: " + std::to_string(srv.port()) +
+                                 ", cipher: chacha20-ietf-poly1305, password: secret}");
+    std::string err;
+    auto ob = vendors::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    EXPECT_EQ(ob->type_name(), "Shadowsocks");
+    auto s = ob->dial("example.com", 443, net::after_ms(5000));
+    std::string big(40000, 'x');  // spans several AEAD chunks
+    s->write_all(big, net::after_ms(5000));
+    std::string back(big.size(), '\0');
+    s->read_exact(back.data(), back.size(), net::after_ms(5000));
+    EXPECT_EQ(back, big);
+    EXPECT_EQ(seen_host, "example.com");
+    EXPECT_EQ(seen_port, 443);
+    s->close();
+}
+
+TEST(Socks5, ConnectWithAuth) {
+    TestServer srv([](net::Stream& s) {
+        auto dl = net::after_ms(5000);
+        unsigned char h[4];
+        s.read_exact(h, 4, dl);  // 05 02 00 02
+        s.write_all(std::string("\x05\x02", 2), dl);
+        unsigned char v, ul;
+        s.read_exact(&v, 1, dl);
+        s.read_exact(&ul, 1, dl);
+        std::string user(ul, '\0');
+        s.read_exact(user.data(), ul, dl);
+        unsigned char pl;
+        s.read_exact(&pl, 1, dl);
+        std::string pass(pl, '\0');
+        s.read_exact(pass.data(), pl, dl);
+        bool ok = user == "u" && pass == "p";
+        s.write_all(std::string(ok ? "\x01\x00" : "\x01\x01", 2), dl);
+        if (!ok) return;
+        unsigned char req[4];
+        s.read_exact(req, 4, dl);
+        unsigned char l;
+        s.read_exact(&l, 1, dl);
+        std::string host(l + 2u, '\0');
+        s.read_exact(host.data(), host.size(), dl);
+        s.write_all(std::string("\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50", 10), dl);
+        s.write_all(std::string("hi:") + host.substr(0, l), dl);
+    });
+    YAML::Node node =
+        YAML::Load("{name: s, type: socks5, server: 127.0.0.1, port: " + std::to_string(srv.port()) + ", username: u, password: p}");
+    std::string err;
+    auto ob = vendors::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    auto s = ob->dial("target.test", 80, net::after_ms(5000));
+    std::string got(14, '\0');
+    s->read_exact(got.data(), got.size(), net::after_ms(5000));
+    EXPECT_EQ(got, "hi:target.test");
+}
+
+TEST(HttpProxy, ConnectTunnel) {
+    TestServer srv([](net::Stream& s) {
+        std::string head = testsupport::read_http_head(s);
+        EXPECT_EQ(head.rfind("CONNECT a.test:443 HTTP/1.1\r\n", 0), 0u);
+        EXPECT_NE(head.find("Proxy-Authorization: Basic dTpw"), std::string::npos);
+        s.write_all(std::string("HTTP/1.1 200 Connection established\r\n\r\ntunnel"), net::after_ms(2000));
+    });
+    YAML::Node node =
+        YAML::Load("{name: h, type: http, server: 127.0.0.1, port: " + std::to_string(srv.port()) + ", username: u, password: p}");
+    std::string err;
+    auto ob = vendors::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    auto s = ob->dial("a.test", 443, net::after_ms(5000));
+    std::string got(6, '\0');
+    s->read_exact(got.data(), 6, net::after_ms(5000));
+    EXPECT_EQ(got, "tunnel");
+}
+
+TEST(ClashVendor, ProxyInfoAndUnsupported) {
+    auto v = vendors::build("Clash", "ignored", "{name: node-a, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-128-gcm, password: x}");
+    ASSERT_TRUE(v->operational());
+    auto pi = v->proxy_info();
+    EXPECT_EQ(pi.Name, "node-a");
+    EXPECT_EQ(pi.Address, "1.2.3.4:8388");
+    EXPECT_EQ(pi.Type, "Shadowsocks");
+
+    // vmess needs the mihomo bridge, which is not configured in tests.
+    auto vm = vendors::build("Clash", "x", "{name: v, type: vmess, server: 1.2.3.4, port: 1, uuid: 00000000-0000-0000-0000-000000000000}");
+    EXPECT_FALSE(vm->operational());
+    EXPECT_EQ(vm->proxy_info().Name, "");
+
+    auto local = vendors::build("Local", "local-node", "");
+    EXPECT_EQ(local->proxy_info().Address, "127.0.0.1");
+    EXPECT_FALSE(vendors::build("Nope", "n", "")->operational());
+}
+
+TEST(Dns, BuildAndParse) {
+    std::string q = net::dns_build_query("example.com", 1, 0x1234);
+    ASSERT_GE(q.size(), 12u + 13u + 4u);
+    // Turn the query into a response with one compressed A answer.
+    std::string r = q;
+    r[2] = static_cast<char>(0x81);
+    r[3] = static_cast<char>(0x80);
+    r[7] = 1;
+    r += std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x5d\xb8\xd8\x22", 16);
+    std::vector<std::string> out;
+    bool tc = true;
+    ASSERT_TRUE(net::dns_parse_answers(r, 1, out, &tc));
+    EXPECT_FALSE(tc);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0], "93.184.216.34");
+    EXPECT_TRUE(net::is_mihomo_dns_token("mihomo://ZG5zOgo="));
+    EXPECT_FALSE(net::is_mihomo_dns_token("8.8.8.8"));
+}
+
+TEST(Dns, MihomoHostsSection) {
+    // hosts: { "+.corp.test": 10.0.0.7 }
+    std::string yaml = "hosts:\n  '+.corp.test': 10.0.0.7\n";
+    std::string token = "mihomo://" + core::base64_std(yaml);
+    bool ok = false;
+    auto ips = net::dns_lookup_mihomo("a.corp.test", token, ok);
+    EXPECT_TRUE(ok);
+    ASSERT_EQ(ips.size(), 1u);
+    EXPECT_EQ(ips[0], "10.0.0.7");
+}
