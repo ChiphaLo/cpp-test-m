@@ -24,13 +24,48 @@ include(Dependencies)
 include(EmbedResources)
 
 # --------------------------------------------------------------- resources --
+# Optional server certificate pairs for -mtls, like upstream's
+# preconfigs/embeded/tls: every <name>.crt with its <name>.key, served in
+# the order miaospeed_tls, miaoko, then by name.
+set(MIAOSPEED_TLS_DIR "" CACHE PATH "Directory of .crt/.key pairs to embed for -mtls")
+set(MIAOSPEED_TLS_BUNDLE ${CMAKE_CURRENT_BINARY_DIR}/tls_pairs.txt)
+set(tls_bundle_text "")
+if(MIAOSPEED_TLS_DIR)
+    file(GLOB tls_crts ${MIAOSPEED_TLS_DIR}/*.crt)
+    set(tls_names "")
+    foreach(crt ${tls_crts})
+        get_filename_component(n ${crt} NAME_WE)
+        list(APPEND tls_names ${n})
+    endforeach()
+    list(SORT tls_names)
+    set(tls_ordered "")
+    foreach(pref miaospeed_tls miaoko)
+        list(FIND tls_names ${pref} idx)
+        if(NOT idx EQUAL -1)
+            list(APPEND tls_ordered ${pref})
+            list(REMOVE_ITEM tls_names ${pref})
+        endif()
+    endforeach()
+    list(APPEND tls_ordered ${tls_names})
+    foreach(n ${tls_ordered})
+        if(NOT EXISTS ${MIAOSPEED_TLS_DIR}/${n}.key)
+            message(FATAL_ERROR "the embedded certificate ${n}.crt has no ${n}.key next to it")
+        endif()
+        file(READ ${MIAOSPEED_TLS_DIR}/${n}.crt crt_text)
+        file(READ ${MIAOSPEED_TLS_DIR}/${n}.key key_text)
+        string(APPEND tls_bundle_text "#pair ${n}\n${crt_text}\n${key_text}\n")
+    endforeach()
+endif()
+file(CONFIGURE OUTPUT ${MIAOSPEED_TLS_BUNDLE} CONTENT "${tls_bundle_text}" @ONLY)
+
 miaospeed_embed_resources(miaospeed_resources
     NAMESPACE ms::resources
     FILES
         ca_certificates  ${CMAKE_CURRENT_SOURCE_DIR}/resources/ca-certificates.crt
         predefined_js    ${CMAKE_CURRENT_SOURCE_DIR}/resources/predefined.js
         default_ip_js    ${CMAKE_CURRENT_SOURCE_DIR}/resources/default_ip.js
-        default_geoip_js ${CMAKE_CURRENT_SOURCE_DIR}/resources/default_geoip.js)
+        default_geoip_js ${CMAKE_CURRENT_SOURCE_DIR}/resources/default_geoip.js
+        tls_pairs        ${MIAOSPEED_TLS_BUNDLE})
 
 # ------------------------------------------------------------------ library --
 file(GLOB_RECURSE MIAOSPEED_SOURCES CONFIGURE_DEPENDS
