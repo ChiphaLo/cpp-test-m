@@ -1,5 +1,7 @@
 #include "net/http.hpp"
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -98,6 +100,33 @@ std::vector<Cookie> HttpResponse::cookies() const {
         }
         if (!c.name.empty()) out.push_back(std::move(c));
     }
+    return out;
+}
+
+std::string gunzip(const std::string& in, std::size_t limit) {
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) throw NetError(NetError::Kind::Protocol, "gzip: init failed");
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    zs.avail_in = static_cast<uInt>(in.size());
+    std::string out;
+    char buf[32768];
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
+        zs.avail_out = sizeof buf;
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc != Z_OK && rc != Z_STREAM_END) {
+            inflateEnd(&zs);
+            throw NetError(NetError::Kind::Protocol, "gzip: invalid data");
+        }
+        out.append(buf, sizeof buf - zs.avail_out);
+        if (out.size() > limit) {
+            inflateEnd(&zs);
+            throw NetError(NetError::Kind::Protocol, "http: body too large");
+        }
+        if (rc == Z_OK && zs.avail_in == 0 && zs.avail_out != 0) break;
+    }
+    inflateEnd(&zs);
     return out;
 }
 
@@ -296,11 +325,23 @@ HttpResponse http_request(const Dialer& dial, HttpRequest req, Deadline dl, std:
             }
             headers.emplace_back("Cookie", c);
         }
+        // Like Go's Transport: ask for gzip unless the caller set
+        // Accept-Encoding or Range, and decode it transparently.
+        bool auto_gzip = method != "HEAD";
+        for (const auto& [k, v] : headers)
+            if (iequals(k, "Accept-Encoding") || iequals(k, "Range")) auto_gzip = false;
+        if (auto_gzip) headers.emplace_back("Accept-Encoding", "gzip");
         HttpConnection conn(open_http_stream(dial, *u, req.network, req.sni, dl));
         conn.write_request(method, *u, headers, body, dl);
         HttpResponse resp;
         if (!conn.read_head(resp, dl, method == "HEAD")) throw NetError(NetError::Kind::Closed, "http: server closed connection");
         resp.body = conn.read_body_all(dl, max_body);
+        if (auto_gzip && iequals(resp.header("Content-Encoding"), "gzip")) {
+            resp.body = gunzip(resp.body, max_body);
+            std::erase_if(resp.headers, [](const auto& h) {
+                return iequals(h.first, "Content-Encoding") || iequals(h.first, "Content-Length");
+            });
+        }
         resp.final_url = url;
         const int sc = resp.status_code;
         const bool isRedirect = sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308;

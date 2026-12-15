@@ -4,6 +4,7 @@ include(FetchContent)
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL 1.1.1 REQUIRED)
+find_package(ZLIB REQUIRED)
 
 # Boost.Asio / Boost.Beast are header-only.
 find_package(Boost 1.81 QUIET CONFIG)

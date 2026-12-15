@@ -53,6 +53,9 @@ struct HttpResponse {
 
 std::string canonical_header_key(const std::string& k);
 
+// Decodes a gzip body (Go's transparent gzip support).
+std::string gunzip(const std::string& in, std::size_t limit = 64u << 20);
+
 // A single HTTP exchange on an open connection, with incremental body reads
 // (used by the speed test).
 class HttpConnection {

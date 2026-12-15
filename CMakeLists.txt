@@ -48,6 +48,7 @@ target_link_libraries(miaospeed_lib PUBLIC
     miaospeed_resources
     miaospeed::boost
     OpenSSL::SSL OpenSSL::Crypto
+    ZLIB::ZLIB
     yaml-cpp::yaml-cpp
     miaospeed::quickjs
     Threads::Threads)
