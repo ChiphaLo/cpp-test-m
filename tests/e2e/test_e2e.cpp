@@ -2,18 +2,26 @@
 // signed requests against the Local vendor and a local HTTP target.
 #include <gtest/gtest.h>
 
+#include <spawn.h>
+#include <sys/wait.h>
+
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 #include "../unit/test_util.hpp"
 #include "core/challenge.hpp"
 #include "core/config.hpp"
 #include "core/json.hpp"
+#include "core/log.hpp"
+#include "net/http.hpp"
 #include "protocol/request.hpp"
 #include "protocol/response.hpp"
 #include "service/reverse.hpp"
 #include "service/server.hpp"
 #include "service/session.hpp"
+#include "vendors/mihomo_sidecar.hpp"
 
 using namespace ms;
 using namespace std::chrono_literals;
@@ -288,4 +296,69 @@ TEST(Interop, ExternalServer) {
     auto bad = make_request(target->port());
     bad.Basics.Invoker = "tampered";
     EXPECT_EQ(run_session(*d2.conn, bad).error, "cannot verify the request, please check your token");
+}
+
+// A vmess node (no native outbound in the C++ port) through the optional
+// mihomo sidecar. Needs a mihomo binary: MIAOSPEED_TEST_MIHOMO=/path/to/mihomo.
+// A second mihomo process plays the vmess server.
+TEST_F(E2E, VmessThroughMihomoSidecar) {
+    const char* mihomo = std::getenv("MIAOSPEED_TEST_MIHOMO");
+    if (!mihomo || !*mihomo) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-111111111111";
+    // Pick a free port for the vmess inbound.
+    std::uint16_t vport = 0;
+    {
+        TestServer probe([](net::Stream&) {});
+        vport = probe.port();
+    }
+    auto dir = std::filesystem::temp_directory_path() / ("ms-vmess-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "config.yaml") << "log-level: warning\nipv6: false\nlisteners:\n"
+                                          "  - {name: vm-in, type: vmess, listen: 127.0.0.1, port: "
+                                       << vport << ", users: [{username: u1, uuid: " << uuid << ", alterId: 0}]}\n";
+    const std::string d = dir.string();
+    char* argv[] = {const_cast<char*>(mihomo), const_cast<char*>("-d"), const_cast<char*>(d.c_str()), nullptr};
+    pid_t pid = 0;
+    ASSERT_EQ(posix_spawn(&pid, mihomo, nullptr, nullptr, argv, environ), 0);
+    // Wait for the inbound to accept connections.
+    bool up = false;
+    for (int i = 0; i < 100 && !up; ++i) {
+        try {
+            net::system_dialer()("127.0.0.1", vport, net::Network::Tcp, net::after_ms(200));
+            up = true;
+        } catch (...) {
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    ASSERT_TRUE(up) << "vmess server did not start";
+
+    vendors::mihomo_path() = mihomo;
+    if (std::getenv("MIAOSPEED_TEST_DEBUG")) log::set_level(log::Level::Debug);
+    auto target = make_target();
+    service::Server server;
+    server.start();
+    auto req = make_request(target->port());
+    req.Vendor = "Clash";
+    req.Nodes = std::vector<protocol::RequestNode>{
+        {"vm1", "{name: vm1, type: vmess, server: 127.0.0.1, port: " + std::to_string(vport) + ", uuid: " + uuid +
+                    ", alterId: 0, cipher: auto, udp: true}"}};
+    req.Challenge = *core::sign_request(kToken, req);
+    auto conn = service::ws_dial("ws://127.0.0.1:" + std::to_string(server.port()) + "/miaospeed", 5s);
+    ASSERT_TRUE(conn.conn) << conn.error;
+    auto c = run_session(*conn.conn, req);
+    server.stop();
+    vendors::mihomo_path().clear();
+    ::kill(pid, SIGTERM);
+    ::waitpid(pid, nullptr, 0);
+    std::filesystem::remove_all(dir);
+
+    ASSERT_TRUE(c.error.empty()) << c.error;
+    ASSERT_TRUE(c.result.has_value());
+    const auto& res = c.result->Result->Results;
+    ASSERT_EQ(res.size(), 1u);
+    EXPECT_EQ(res[0].Proxy.Name, "vm1");
+    EXPECT_EQ(res[0].Proxy.Address, "127.0.0.1:" + std::to_string(vport));
+    EXPECT_EQ(res[0].Proxy.Type, "Vmess");  // interfaces.Vmess
+    ASSERT_TRUE(res[0].Matrices.has_value());
+    EXPECT_EQ((*res[0].Matrices)[1].Payload, R"({"Values":[204,204]})");
 }
