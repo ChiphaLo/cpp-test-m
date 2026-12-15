@@ -308,6 +308,52 @@ StreamPtr open_http_stream(const Dialer& dial, const Url& u, Network network, co
     return s;
 }
 
+std::string resolve_reference(const Url& u, const std::string& loc) {
+    if (loc.find("://") != std::string::npos) return loc;
+    if (loc.rfind("//", 0) == 0) return u.scheme + ":" + loc;
+    if (!loc.empty() && loc.front() == '/') return u.scheme + "://" + u.host_header() + loc;
+    std::string base = u.path.empty() ? "/" : u.path;
+    base = base.substr(0, base.rfind('/') + 1);
+    return u.scheme + "://" + u.host_header() + base + loc;
+}
+
+StreamingResponse http_open(const Dialer& dial, const HttpRequest& req, Deadline dl,
+                            const std::function<void(HttpConnection&)>& body_writer) {
+    std::vector<std::string> redirects;
+    std::string url = req.url;
+    std::string method = req.method.empty() ? "GET" : req.method;
+    bool first = true;
+    for (;;) {
+        auto u = Url::parse(url);
+        if (!u || u->host.empty()) throw NetError(NetError::Kind::Protocol, "invalid url: " + url);
+        auto conn = std::make_unique<HttpConnection>(open_http_stream(dial, *u, req.network, req.sni, dl));
+        if (first && body_writer) {
+            conn->write_request(method, *u, req.headers, "", dl, true);
+            body_writer(*conn);
+        } else {
+            conn->write_request(method, *u, req.headers, first ? req.body : "", dl);
+        }
+        first = false;
+        StreamingResponse out;
+        if (!conn->read_head(out.head, dl, method == "HEAD"))
+            throw NetError(NetError::Kind::Closed, "http: server closed connection");
+        out.head.final_url = url;
+        const int sc = out.head.status_code;
+        const bool isRedirect = sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308;
+        const std::string loc = out.head.header("Location");
+        if (!isRedirect || loc.empty() || req.no_redirect || redirects.size() > 64) {
+            out.head.redirects = std::move(redirects);
+            out.conn = std::move(conn);
+            return out;
+        }
+        redirects.push_back(loc);
+        url = resolve_reference(*u, loc);
+        if (sc == 301 || sc == 302 || sc == 303) {
+            if (method != "GET" && method != "HEAD") method = "GET";
+        }
+    }
+}
+
 HttpResponse http_request(const Dialer& dial, HttpRequest req, Deadline dl, std::size_t max_body) {
     std::vector<std::string> redirects;
     std::string url = req.url;
@@ -351,18 +397,7 @@ HttpResponse http_request(const Dialer& dial, HttpRequest req, Deadline dl, std:
             return resp;
         }
         redirects.push_back(loc);
-        // Resolve the Location relative to the current URL.
-        if (loc.find("://") != std::string::npos) {
-            url = loc;
-        } else if (loc.rfind("//", 0) == 0) {
-            url = u->scheme + ":" + loc;
-        } else if (!loc.empty() && loc.front() == '/') {
-            url = u->scheme + "://" + u->host_header() + loc;
-        } else {
-            std::string base = u->path.empty() ? "/" : u->path;
-            base = base.substr(0, base.rfind('/') + 1);
-            url = u->scheme + "://" + u->host_header() + base + loc;
-        }
+        url = resolve_reference(*u, loc);
         if (sc == 301 || sc == 302 || sc == 303) {
             if (method != "GET" && method != "HEAD") method = "GET";
             body.clear();

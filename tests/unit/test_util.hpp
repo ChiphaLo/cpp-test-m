@@ -119,7 +119,8 @@ inline std::string read_http_head(ms::net::Stream& s) {
     std::string h;
     char c;
     auto dl = ms::net::after_ms(5000);
-    while (h.size() < 65536 && h.find("\r\n\r\n") == std::string::npos) {
+    // Accept bare-LF heads too: Go's netcat ping sends "\n" line endings.
+    while (h.size() < 65536 && h.find("\r\n\r\n") == std::string::npos && h.find("\n\n") == std::string::npos) {
         if (s.read_some(&c, 1, dl) == 0) break;
         h.push_back(c);
     }

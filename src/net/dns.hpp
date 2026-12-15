@@ -41,6 +41,9 @@ std::vector<std::string> dns_lookup_mihomo(const std::string& domain, const std:
 std::vector<std::string> dns_lookup(const std::string& domain, const std::vector<std::string>& servers);
 
 // utils.LookupIPv46, with the one-minute result cache.
+// net.ParseIP(s) != nil
+bool is_ip_literal(const std::string& s);
+
 IPStacks lookup_ipv46(const std::string& domain, int retry, const std::vector<std::string>& servers);
 
 }  // namespace ms::net

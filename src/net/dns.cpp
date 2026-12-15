@@ -23,6 +23,12 @@
 
 namespace ms::net {
 
+bool is_ip_literal(const std::string& s) {
+    unsigned char b[16];
+    return inet_pton(AF_INET, s.c_str(), b) == 1 || inet_pton(AF_INET6, s.c_str(), b) == 1;
+}
+
+
 namespace {
 
 constexpr std::uint16_t kTypeA = 1;
@@ -92,11 +98,6 @@ std::vector<std::string> system_lookup(const std::string& domain) {
     }
     ::freeaddrinfo(res);
     return out;
-}
-
-bool is_ip_literal(const std::string& s) {
-    unsigned char b[16];
-    return inet_pton(AF_INET, s.c_str(), b) == 1 || inet_pton(AF_INET6, s.c_str(), b) == 1;
 }
 
 // One exchange over a length-prefixed stream (DNS over TCP / TLS).

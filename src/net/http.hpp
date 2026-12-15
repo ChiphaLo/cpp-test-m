@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -96,5 +97,19 @@ StreamPtr open_http_stream(const Dialer& dial, const Url& u, Network network, co
 // Full request with redirect handling (max 64 recorded redirects, Go's
 // CheckRedirect in vendors/commons.go). Throws NetError on failure.
 HttpResponse http_request(const Dialer& dial, HttpRequest req, Deadline dl, std::size_t max_body = 64u << 20);
+
+// A response whose body has not been read yet (speed tests). Redirects are
+// followed like http_request (their bodies are discarded).
+struct StreamingResponse {
+    std::unique_ptr<HttpConnection> conn;
+    HttpResponse head;  // body empty
+};
+// `body_writer`, when set, streams a chunked request body on the first hop
+// and must finish it with write_chunk(nullptr, 0).
+StreamingResponse http_open(const Dialer& dial, const HttpRequest& req, Deadline dl,
+                            const std::function<void(HttpConnection&)>& body_writer = nullptr);
+
+// Resolves a Location header against the request URL.
+std::string resolve_reference(const Url& base, const std::string& loc);
 
 }  // namespace ms::net
