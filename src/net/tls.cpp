@@ -1,4 +1,5 @@
 #include "net/tls.hpp"
+#include "net/tls_internal.hpp"
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -33,7 +34,9 @@ void load_embedded_roots(X509_STORE* store) {
     BIO_free(bio);
 }
 
-SSL_CTX* shared_ctx(bool embedded_only) {
+}  // namespace
+
+SSL_CTX* client_tls_context(bool embedded_only) {
     static std::once_flag once[2];
     static SSL_CTX* ctx[2] = {nullptr, nullptr};
     const int idx = embedded_only ? 1 : 0;
@@ -48,10 +51,32 @@ SSL_CTX* shared_ctx(bool embedded_only) {
     return ctx[idx];
 }
 
+void check_tls_pin(SSL* ssl, const std::string& pin) {
+    if (pin.empty()) return;
+    X509* peer = SSL_get0_peer_certificate(ssl);
+    if (!peer) throw NetError(NetError::Kind::Protocol, "tls: no peer certificate to pin");
+    unsigned char md[32];
+    unsigned int n = 0;
+    if (X509_digest(peer, EVP_sha256(), md, &n) != 1 || n != sizeof md)
+        throw NetError(NetError::Kind::Protocol, "tls: failed to hash certificate");
+    static const char* hex = "0123456789abcdef";
+    std::string got;
+    for (unsigned i = 0; i < n; ++i) {
+        got.push_back(hex[md[i] >> 4]);
+        got.push_back(hex[md[i] & 15]);
+    }
+    std::string want;
+    for (char c : pin)
+        if (c != ':' && c != ' ') want.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (got != want) throw NetError(NetError::Kind::Protocol, "tls: certificate fingerprint mismatch");
+}
+
+namespace {
+
 class TlsStream final : public TlsConn {
 public:
     TlsStream(StreamPtr inner, const TlsOptions& opt) : inner_(std::move(inner)) {
-        ssl_ = SSL_new(shared_ctx(opt.embedded_roots_only));
+        ssl_ = SSL_new(client_tls_context(opt.embedded_roots_only));
         rbio_ = BIO_new(BIO_s_mem());
         wbio_ = BIO_new(BIO_s_mem());
         SSL_set_bio(ssl_, rbio_, wbio_);
@@ -97,7 +122,7 @@ public:
             int r = SSL_do_handshake(ssl_);
             flush(dl);
             if (r == 1) {
-                check_pin();
+                check_tls_pin(ssl_, pin_);
                 return;
             }
             int err = SSL_get_error(ssl_, r);
@@ -173,6 +198,11 @@ public:
         std::string out;
         char buf[16384];
         int n;
+        while (SSL_pending(ssl_) > 0) {
+            n = SSL_read(ssl_, buf, sizeof buf);
+            if (n <= 0) throw NetError(NetError::Kind::Protocol, "tls: failed to drain pending data");
+            out.append(buf, static_cast<std::size_t>(n));
+        }
         while ((n = BIO_read(rbio_, buf, sizeof buf)) > 0) out.append(buf, static_cast<std::size_t>(n));
         out += pending_;
         pending_.clear();
@@ -196,26 +226,6 @@ private:
         EVP_PKEY_free(k);
         ERR_clear_error();
     }
-    void check_pin() {
-        if (pin_.empty()) return;
-        X509* peer = SSL_get1_peer_certificate(ssl_);
-        if (!peer) throw NetError(NetError::Kind::Protocol, "tls: no peer certificate to pin");
-        unsigned char md[32];
-        unsigned int n = 0;
-        X509_digest(peer, EVP_sha256(), md, &n);
-        X509_free(peer);
-        static const char* hex = "0123456789abcdef";
-        std::string got;
-        for (unsigned i = 0; i < n; ++i) {
-            got.push_back(hex[md[i] >> 4]);
-            got.push_back(hex[md[i] & 15]);
-        }
-        std::string want;
-        for (char c : pin_)
-            if (c != ':' && c != ' ') want.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        if (got != want) throw NetError(NetError::Kind::Protocol, "tls: certificate fingerprint mismatch");
-    }
-
     void flush(Deadline dl) {
         char buf[16384];
         int n;

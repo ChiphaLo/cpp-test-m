@@ -1,8 +1,4 @@
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cmath>
@@ -11,6 +7,7 @@
 #include "macros/macro.hpp"
 #include "matrices/matrix.hpp"
 #include "test_util.hpp"
+#include "udp_server.hpp"
 
 using namespace ms;
 using testsupport::TestServer;
@@ -269,59 +266,11 @@ TEST(Stun, EncodeDecode) {
     EXPECT_EQ(macros::stun::nat_type_to_string(MapType::Failed, FilterType::Independent), "Unknown");
 }
 
-// A tiny STUN server that answers every binding request with the sender's
-// address and an OTHER-ADDRESS pointing at itself.
 TEST(Stun, FullConeAgainstLocalServer) {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ASSERT_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a), 0);
-    socklen_t al = sizeof a;
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &al);
-    const std::uint16_t port = ntohs(a.sin_port);
-    std::atomic<bool> stop{false};
-    std::thread srv([&] {
-        timeval tv{0, 100000};
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        while (!stop) {
-            char buf[512];
-            sockaddr_in from{};
-            socklen_t fl = sizeof from;
-            ssize_t n = ::recvfrom(fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
-            if (n < 20) continue;
-            std::string resp;
-            auto put16 = [&](std::uint16_t v) {
-                resp.push_back(static_cast<char>(v >> 8));
-                resp.push_back(static_cast<char>(v));
-            };
-            put16(0x0101);
-            put16(24);
-            resp.append(buf + 4, 16);  // cookie + txid
-            // XOR-MAPPED-ADDRESS
-            put16(0x0020);
-            put16(8);
-            put16(0x0001);
-            put16(static_cast<std::uint16_t>(ntohs(from.sin_port) ^ 0x2112));
-            std::uint32_t ip = ntohl(from.sin_addr.s_addr) ^ 0x2112A442;
-            put16(static_cast<std::uint16_t>(ip >> 16));
-            put16(static_cast<std::uint16_t>(ip));
-            // OTHER-ADDRESS
-            put16(0x802C);
-            put16(8);
-            put16(0x0001);
-            put16(port);
-            put16(0x7F00);
-            put16(0x0001);
-            ::sendto(fd, resp.data(), resp.size(), 0, reinterpret_cast<sockaddr*>(&from), fl);
-        }
-    });
+    testsupport::StunServer srv;
     protocol::SlaveRequest r;
-    r.Configs.STUNURL = " udp://127.0.0.1:" + std::to_string(port) + " ";
+    r.Configs.STUNURL = " udp://127.0.0.1:" + std::to_string(srv.port()) + " ";
     macros::UdpMacro m;
     m.run(vendors::build("Local", "local", ""), r);
-    stop = true;
-    srv.join();
-    ::close(fd);
     EXPECT_EQ(m.NATType, "FullCone");
 }

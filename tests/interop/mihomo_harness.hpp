@@ -11,16 +11,20 @@
 #include <fcntl.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
 #include "../unit/test_util.hpp"
 #include "net/stream.hpp"
 #include "proxy/base.hpp"
+#include "proxy/crypto.hpp"
+#include "proxy/encoding.hpp"
 
 extern char** environ;
 
@@ -50,17 +54,24 @@ inline const char* mihomo_binary() {
     return (m && *m) ? m : nullptr;
 }
 
-// A free local port (TCP and UDP both happen to be free in practice).
+// The proxy listeners may bind both protocols. A free UDP port alone
+// can still collide with a TCP connection left in TIME_WAIT by another test.
 inline std::uint16_t free_port() {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    socklen_t l = sizeof a;
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &l);
-    ::close(fd);
-    return ntohs(a.sin_port);
+    for (int i = 0; i < 32; ++i) {
+        int tcp = ::socket(AF_INET, SOCK_STREAM, 0);
+        int udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto* addr = reinterpret_cast<sockaddr*>(&a);
+        socklen_t len = sizeof a;
+        bool ok = tcp >= 0 && udp >= 0 && ::bind(tcp, addr, len) == 0 &&
+                  ::getsockname(tcp, addr, &len) == 0 && ::bind(udp, addr, len) == 0;
+        if (tcp >= 0) ::close(tcp);
+        if (udp >= 0) ::close(udp);
+        if (ok) return ntohs(a.sin_port);
+    }
+    throw std::runtime_error("no available TCP/UDP loopback port");
 }
 
 inline std::string replace_all(std::string s, const std::string& from, const std::string& to) {
@@ -73,10 +84,9 @@ inline std::string replace_all(std::string s, const std::string& from, const std
 class MihomoServer {
 public:
     explicit MihomoServer(const std::vector<std::string>& listeners, const std::string& extra = {}) {
-        static int seq = 0;
-        dir_ = std::filesystem::temp_directory_path() /
-               ("ms-interop-" + std::to_string(::getpid()) + "-" + std::to_string(++seq));
-        std::filesystem::create_directories(dir_);
+        auto path = (std::filesystem::temp_directory_path() / "ms-interop-XXXXXX").string();
+        if (!::mkdtemp(path.data())) throw std::runtime_error("cannot create mihomo test directory");
+        dir_ = path;
         std::ofstream(dir_ / "cert.pem") << kCert;
         std::ofstream(dir_ / "key.pem") << kKey;
         std::ostringstream cfg;
@@ -94,12 +104,22 @@ public:
         posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         posix_spawn_file_actions_adddup2(&fa, 1, 2);
         const char* bin = mihomo_binary();
-        char* argv[] = {const_cast<char*>(bin), const_cast<char*>("-d"), const_cast<char*>(d.c_str()), nullptr};
+        // The provider log line precedes tunnel.OnRunning(). A connection
+        // at that point can be accepted and immediately reset. The post-up
+        // hook runs after the tunnel is ready. Quote the temp path for sh.
+        const auto ready = dir_ / "ready";
+        std::string hook = ": > '" + replace_all(ready.string(), "'", "'\\''") + "'";
+        char* argv[] = {const_cast<char*>(bin), const_cast<char*>("-d"), const_cast<char*>(d.c_str()),
+                        const_cast<char*>("-post-up"), hook.data(), nullptr};
         if (posix_spawn(&pid_, bin, &fa, nullptr, argv, environ) != 0) pid_ = 0;
         posix_spawn_file_actions_destroy(&fa);
         for (int i = 0; i < 100 && pid_; ++i) {
-            if (log_text().find("Start initial compatible provider") != std::string::npos) {
-                ready_ = true;
+            if (std::filesystem::exists(ready)) {
+                ready_ = log_text().find("listen err:") == std::string::npos;
+                break;
+            }
+            if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                pid_ = 0;
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -125,6 +145,93 @@ private:
     pid_t pid_ = 0;
     bool ready_ = false;
 };
+
+enum class VlessMode { VisionTls, Reality, RealityGrpc, VisionReality };
+
+// The HTTPS destination must run separately from the VLESS hop. An HTTP
+// CONNECT back into the same core trips mihomo's loopback detector.
+struct VlessTlsCase {
+    const std::uint16_t https_port = free_port();
+    const std::string cert = ", certificate: {CERT}, private-key: {KEY}";
+    MihomoServer target{{"{name: dest, type: http, listen: 127.0.0.1, port: " +
+                          std::to_string(https_port) + cert + "}"}};
+    const std::string port = std::to_string(free_port());
+    const bool vision, reality;
+    std::string listener, proxy;
+
+    explicit VlessTlsCase(VlessMode mode)
+        : vision(mode == VlessMode::VisionTls || mode == VlessMode::VisionReality),
+          reality(mode != VlessMode::VisionTls) {
+        const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-111111111111";
+        const std::string flow = vision ? ", flow: xtls-rprx-vision" : "";
+        listener = "{name: in, type: vless, listen: 127.0.0.1, port: " + port +
+                   ", users: [{username: u, uuid: " + uuid + flow + "}]";
+        proxy = "{name: vm1, type: vless, server: 127.0.0.1, port: " + port + ", uuid: " + uuid +
+                ", udp: true, packet-encoding: xudp, tls: true, servername: example.com" + flow;
+        if (reality) {
+            const auto key = ms::proxy::crypto::x25519_generate();
+            listener += ", reality-config: {dest: '127.0.0.1:" + std::to_string(https_port) + "', private-key: '" +
+                        ms::proxy::base64_encode(key.priv, true, false) +
+                        "', short-id: ['0123456789abcdef'], server-names: [example.com]}";
+            proxy += ", client-fingerprint: chrome, reality-opts: {public-key: '" +
+                     ms::proxy::base64_encode(key.pub, true, false) + "', short-id: '0123456789abcdef'}";
+        } else {
+            listener += cert;
+            proxy += ", skip-cert-verify: true";
+        }
+        if (mode == VlessMode::RealityGrpc) {
+            listener += ", grpc-service-name: echo";
+            proxy += ", network: grpc, grpc-opts: {grpc-service-name: echo}";
+        }
+        listener += "}";
+        proxy += "}";
+    }
+};
+
+#ifdef MIAOSPEED_HAVE_QUIC
+enum class QuicMode { Hysteria2, Hysteria2Salamander, TuicV4Native, TuicV4Quic, TuicV5Native, TuicV5Quic };
+
+// Both the direct interoperability tests and the signed request tests
+// use the same single-user server configuration on loopback.
+struct QuicCase {
+    const std::string port = std::to_string(free_port());
+    std::string listener, proxy;
+
+    explicit QuicCase(QuicMode mode) {
+        const bool hy2 = mode == QuicMode::Hysteria2 || mode == QuicMode::Hysteria2Salamander;
+        const std::string type = hy2 ? "hysteria2" : "tuic";
+        listener = "{name: in, type: " + type + ", listen: 127.0.0.1, port: " + port +
+                   ", certificate: {CERT}, private-key: {KEY}, alpn: [h3]";
+        proxy = "{name: vm1, type: " + type + ", server: 127.0.0.1, port: " + port +
+                ", sni: example.com, skip-cert-verify: true, alpn: [h3], udp: true";
+        if (hy2) {
+            listener += ", users: {test: hy2-pass}";
+            proxy += ", password: hy2-pass";
+            if (mode == QuicMode::Hysteria2) proxy += ", up: 64 Mbps, down: 100";
+            if (mode == QuicMode::Hysteria2Salamander) {
+                const std::string obfs = ", obfs: salamander, obfs-password: local-salamander-key";
+                listener += obfs;
+                proxy += obfs;
+            }
+        } else {
+            if (mode == QuicMode::TuicV4Native || mode == QuicMode::TuicV4Quic) {
+                listener += ", token: [tuic-token]";
+                proxy += ", token: tuic-token";
+                if (mode == QuicMode::TuicV4Quic) proxy += ", fast-open: true";
+            } else {
+                // A zero byte in the TLS exporter label catches C-string truncation.
+                const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-001111111111";
+                listener += ", users: {'" + uuid + "': tuic-pass}";
+                proxy += ", uuid: " + uuid + ", password: tuic-pass";
+            }
+            const bool quic = mode == QuicMode::TuicV4Quic || mode == QuicMode::TuicV5Quic;
+            proxy += quic ? ", udp-relay-mode: quic" : ", udp-relay-mode: native";
+        }
+        listener += "}";
+        proxy += "}";
+    }
+};
+#endif
 
 // TCP echo target.
 inline std::unique_ptr<testsupport::TestServer> echo_server() {

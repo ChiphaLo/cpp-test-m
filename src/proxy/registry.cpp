@@ -45,7 +45,8 @@ OutboundPtr make_outbound(const YAML::Node& node, std::string& err) {
     for (const auto& e : kTable) {
         if (type != e.type) continue;
         const std::int64_t port = o.integer("port");
-        if (o.str("server").empty() || port <= 0 || port > 65535) {
+        const bool has_ports = type == "hysteria2" && !o.str("ports").empty();
+        if (o.str("server").empty() || port < 0 || port > 65535 || (!port && !has_ports)) {
             err = "missing server or port";
             return nullptr;
         }

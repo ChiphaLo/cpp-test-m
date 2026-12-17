@@ -14,6 +14,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(MIAOSPEED_BUILD_TESTS "Build unit and end-to-end tests" ON)
+option(MIAOSPEED_WITH_QUIC "Build Hysteria2 and TUIC with ngtcp2 and OpenSSL 3.5+" ON)
 option(MIAOSPEED_WITH_MAXMINDDB "Enable MaxMind MMDB lookups (needs libmaxminddb)" ON)
 set(MIAOSPEED_BUILD_TOKEN "MIAOKO4|580JxAo049R|GEnERAl|1X571R930|T0kEN" CACHE STRING
     "BUILDTOKEN mixed into every signature (upstream default keeps Miaoko compatibility)")
@@ -71,6 +72,9 @@ miaospeed_embed_resources(miaospeed_resources
 file(GLOB_RECURSE MIAOSPEED_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 list(FILTER MIAOSPEED_SOURCES EXCLUDE REGEX ".*/src/cli/main\\.cpp$")
+if(NOT MIAOSPEED_WITH_QUIC)
+    list(FILTER MIAOSPEED_SOURCES EXCLUDE REGEX ".*/proxy/(quic|tuic|hysteria2)\\.cpp$")
+endif()
 
 add_library(miaospeed_lib STATIC ${MIAOSPEED_SOURCES})
 target_include_directories(miaospeed_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -89,6 +93,10 @@ target_link_libraries(miaospeed_lib PUBLIC
     miaospeed::nghttp2
     BLAKE3::blake3
     Threads::Threads)
+if(MIAOSPEED_WITH_QUIC)
+    target_link_libraries(miaospeed_lib PUBLIC ngtcp2_crypto_ossl_static)
+    target_compile_definitions(miaospeed_lib PUBLIC MIAOSPEED_HAVE_QUIC=1)
+endif()
 if(MIAOSPEED_WITH_MAXMINDDB AND TARGET miaospeed::maxminddb)
     target_link_libraries(miaospeed_lib PUBLIC miaospeed::maxminddb)
     target_compile_definitions(miaospeed_lib PUBLIC MIAOSPEED_HAVE_MAXMINDDB=1)

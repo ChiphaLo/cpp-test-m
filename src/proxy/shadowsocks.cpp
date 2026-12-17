@@ -14,6 +14,7 @@
 #include "proxy/protocols.hpp"
 #include "proxy/tls.hpp"
 #include "proxy/transport.hpp"
+#include "proxy/uot.hpp"
 #include "net/tls.hpp"
 
 namespace ms::proxy {
@@ -519,62 +520,6 @@ private:
     crypto::AeadPtr session_aead_, packet_aead_, remote_aead_;
 };
 
-// sing's UDP over TCP (uot): packets carried in a stream to a magic
-// destination. Addresses use the families 0 (IPv4), 1 (IPv6), 2 (domain).
-std::string uot_addr(const std::string& host, std::uint16_t port) {
-    std::string a = socks_addr(host, port);
-    a[0] = a[0] == 1 ? 0 : a[0] == 4 ? 1 : 2;
-    return a;
-}
-
-class UotPacketConn final : public net::PacketConn {
-public:
-    explicit UotPacketConn(StreamPtr s, bool v2) : s_(std::move(s)), v2_(v2) {}
-    void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
-        std::string pkt;
-        if (v2_ && !sent_request_) {
-            // Request{IsConnect: false, Destination} in SOCKS encoding
-            pkt.push_back(0);
-            pkt += socks_addr(to.host, to.port);
-            sent_request_ = true;
-        }
-        pkt += uot_addr(to.host, to.port);
-        put_be16(pkt, static_cast<std::uint16_t>(n));
-        pkt.append(static_cast<const char*>(buf), n);
-        s_->write_all(pkt, dl);
-    }
-    std::size_t recv_from(void* buf, std::size_t n, net::Endpoint& from, Deadline dl) override {
-        unsigned char fam = 0;
-        s_->read_exact(&fam, 1, dl);
-        std::string raw(1, static_cast<char>(fam == 0 ? 1 : fam == 1 ? 4 : 3));
-        std::size_t len = fam == 0 ? 4 : fam == 1 ? 16 : 0;
-        if (fam == 2) {
-            unsigned char l = 0;
-            s_->read_exact(&l, 1, dl);
-            raw.push_back(static_cast<char>(l));
-            len = l;
-        }
-        std::string rest(len + 2, '\0');
-        s_->read_exact(rest.data(), rest.size(), dl);
-        raw += rest;
-        std::size_t off = 0;
-        parse_socks_addr(raw, off, from.host, from.port);
-        char lb[2];
-        s_->read_exact(lb, 2, dl);
-        std::string data(be16(lb), '\0');
-        s_->read_exact(data.data(), data.size(), dl);
-        std::size_t k = std::min(n, data.size());
-        std::memcpy(buf, data.data(), k);
-        return k;
-    }
-    void close() override { s_->close(); }
-
-private:
-    StreamPtr s_;
-    bool v2_;
-    bool sent_request_ = false;
-};
-
 // -------------------------------------------------------------- outbound
 
 struct PluginConfig {
@@ -629,8 +574,7 @@ public:
         if (!udp) return Outbound::listen_packet(dl);
         if (uot) {
             const bool v2 = uot_version == 2;
-            StreamPtr s = wrap_method(open(dl), method,
-                                      socks_addr(v2 ? "sp.v2.udp-over-tcp.arpa" : "sp.udp-over-tcp.arpa", 0));
+            StreamPtr s = wrap_method(open(dl), method, socks_addr(uot_destination(v2), 0));
             return std::make_unique<UotPacketConn>(std::move(s), v2);
         }
         return std::make_unique<SsUdp>(open_udp_to(server, port, dl, opts), method);

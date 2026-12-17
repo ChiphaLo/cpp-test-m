@@ -1,4 +1,4 @@
-// Protocols whose native implementation has not landed yet.
+// Protocols that are unavailable in this build.
 #include "proxy/protocols.hpp"
 
 namespace ms::proxy {
@@ -11,13 +11,19 @@ namespace ms::proxy {
 
 MS_PENDING(make_shadowsocksr, "ShadowsocksR")
 MS_PENDING(make_snell, "Snell")
-MS_PENDING(make_vmess, "Vmess")
-MS_PENDING(make_vless, "Vless")
 MS_PENDING(make_anytls, "AnyTLS")
 MS_PENDING(make_ssh, "SSH")
 MS_PENDING(make_hysteria, "Hysteria")
-MS_PENDING(make_hysteria2, "Hysteria2")
-MS_PENDING(make_tuic, "TUIC")
+#ifndef MIAOSPEED_HAVE_QUIC
+OutboundPtr make_hysteria2(const Opts&, std::string& err) {
+    err = "Hysteria2 requires a build with MIAOSPEED_WITH_QUIC=ON";
+    return nullptr;
+}
+OutboundPtr make_tuic(const Opts&, std::string& err) {
+    err = "TUIC requires a build with MIAOSPEED_WITH_QUIC=ON";
+    return nullptr;
+}
+#endif
 MS_PENDING(make_shadowquic, "ShadowQuic")
 MS_PENDING(make_masque, "Masque")
 MS_PENDING(make_trusttunnel, "TrustTunnel")

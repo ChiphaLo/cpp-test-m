@@ -10,14 +10,15 @@
 
 ## 构建
 
-依赖：CMake ≥ 3.20、支持 C++20 的编译器（GCC 13 / Clang 17 已验证）、OpenSSL ≥ 1.1.1、zlib。
+在 Linux 上构建，需要 CMake ≥ 3.20、支持 C++20 的编译器（如 GCC 13）、OpenSSL ≥ 3.5、zlib。
+默认启用 QUIC，CMake 会下载并校验 ngtcp2 v1.26.0 的源码。使用 OpenSSL 3.0–3.4 时，可在配置阶段加上 `-DMIAOSPEED_WITH_QUIC=OFF`，此时不构建 Hysteria2 和 TUIC。
 以下依赖优先使用系统包，找不到时由 CMake 自动下载：Boost（Asio + Beast，仅头文件）、yaml-cpp、
-GoogleTest；QuickJS-ng 总是通过 FetchContent 获取。libmaxminddb 为可选项（缺失时 `-mmdb` 不可用）。
+nghttp2、BLAKE3、GoogleTest。QuickJS-ng 通过 FetchContent 获取。libmaxminddb 为可选项（缺失时 `-mmdb` 不可用）。
 
 ```bash
-# Debian / Ubuntu
+# Debian 13 或提供 OpenSSL 3.5 以上版本的发行版
 sudo apt install build-essential cmake ninja-build libssl-dev zlib1g-dev \
-    libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev
+    libboost-dev libyaml-cpp-dev libmaxminddb-dev libnghttp2-dev libgtest-dev
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -31,6 +32,7 @@ ctest --test-dir build --output-on-failure
 | `MIAOSPEED_BUILD_TOKEN` | 编译期签名令牌（对应上游 `utils/embeded/BUILDTOKEN.key`），必须与客户端一致 |
 | `MIAOSPEED_TLS_DIR` | 存放 `*.crt` / `*.key` 证书对的目录，编译时嵌入，供 `-mtls` 使用（对应上游 `preconfigs/embeded/tls`） |
 | `MIAOSPEED_BUILD_TESTS` | 是否构建测试，默认 `ON` |
+| `MIAOSPEED_WITH_QUIC` | 使用 ngtcp2 和 OpenSSL 的 QUIC TLS 回调构建 Hysteria2、TUIC，默认 `ON` |
 
 ## 使用
 
@@ -45,9 +47,6 @@ ctest --test-dir build --output-on-failure
 ./build/miaospeed misc -maxmind-update-license YOUR_LICENSE
 ```
 
-C++ 版新增一个参数：`-mihomo /path/to/mihomo`，用于把本地尚未原生实现的代理协议交给外部 mihomo
-进程处理（见下文）。
-
 ## 已实现
 
 - **协议层**：请求解析与签名（含 ApiVersion 0–3 的不同签名形状）、响应 JSON（字段顺序、HTML 转义、
@@ -58,18 +57,95 @@ C++ 版新增一个参数：`-mihomo /path/to/mihomo`，用于把本地尚未原
 - **测试项**：全部上游 matrix —— `TEST_PING_*`、`TEST_HTTP_CODE`、`SPEED_*` / `USPEED_*`、`UDP_TYPE`（STUN NAT 类型）、
   `GEOIP_INBOUND` / `GEOIP_OUTBOUND`（在线查询或本地 mmdb）、`TEST_HIJACK_DETECTION`、`TEST_SCRIPT`、`DEBUG_SLEEP`。
 - **脚本引擎**：QuickJS-ng 运行上游的 `predefined.js`、默认 GeoIP / IP 脚本，提供 `print`、`console`、`fetch`、`netcat` 等宿主函数。
-- **代理（Clash vendor）**：解析 mihomo 节点 YAML，原生实现 socks5（含 TLS、UDP）、http（CONNECT、TLS）、
-  shadowsocks AEAD（aes-128/192/256-gcm、chacha20-ietf-poly1305，TCP+UDP）、trojan（TCP+UDP）。
+- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、Hysteria2 和 TUIC。
 - **命令行**：`server` / `script` / `misc` / `-version`，参数解析行为与 Go `flag` 包一致。
+
+## VMess 与 VLESS 的支持范围
+
+两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`h2`、`grpc` 和 TLS。
+节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
+
+| 协议 | 配置 | 开启 `udp: true` 后 |
+| --- | --- | --- |
+| VMess AEAD | `alterId: 0`，`cipher` 可用 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none` 或 `zero` | 默认单目标，每包 1–15000 字节。多目标需配置 `packet-encoding: xudp` 或 `xudp: true` |
+| VLESS v0 | `flow` 留空或使用下述 Vision 配置，`encryption` 留空或设为 `none` | 默认使用 XUDP，可在同一连接上切换目标 |
+
+STUN 映射测试需要切换目标地址。VMess 单目标模式下切换会报错，建议为支持 XUDP 的节点显式开启该模式。
+VMess 加密数据流每个方向最多使用 65536 个分块，达到上限后停止收发该方向的数据，避免重用 nonce。
+目前不支持旧版 VMess、`global-padding`、`authenticated-length`、ECH、smux 或 packetaddr。
+
+### VLESS Vision 与 REALITY
+
+以下是同时启用两项功能的单节点模板。请用服务端提供的地址、UUID、域名、公钥和 short-id 替换示例值。
+
+```yaml
+name: vless-vision
+type: vless
+server: 192.0.2.1
+port: 443
+uuid: "<UUID>"
+network: tcp
+udp: true
+tls: true
+servername: example.com
+flow: xtls-rprx-vision
+reality-opts:
+  public-key: "<X25519 公钥>"
+  short-id: "0123456789abcdef"
+```
+
+- 单用 Vision 时删除 `reality-opts` 整段，外层使用普通 TLS 1.3。Vision 要求 TCP 和 `tls: true`，也接受 `xtls-rprx-vision-udp443`。识别到受支持的内层 TLS 1.3 会话后，收发两个方向可分别切换到直传，其他数据仍经外层 TLS 传输。
+- 单用 REALITY 时删除 `flow`。需要 `tls: true` 和域名形式的 SNI，使用 IP 连接时请填写 `servername`。公钥为不带填充的 Base64URL 编码的 32 字节 X25519 公钥。short-id 可省略或写成 0–8 字节的十六进制字符串，建议始终加引号以保留前导零。
+- 即使配置 `skip-cert-verify: true`，REALITY 仍校验临时证书、TLS 握手签名和 Finished。当前不支持 REALITY 叠加 WebSocket、ECH、客户端证书或证书指纹固定，也不支持 X25519MLKEM768。`client-fingerprint` 可解析，但不会精确复现指定的 uTLS 指纹。
+
+## Hysteria2 与 TUIC
+
+以下各是一份独立的节点模板。请替换服务器地址、端口、SNI 和凭据。两个协议默认验证服务端证书，支持用 `fingerprint` 指定叶证书的 SHA-256 十六进制指纹。配置指纹后，即便开启 `skip-cert-verify` 也必须匹配指纹。
+
+```yaml
+name: hy2
+type: hysteria2
+server: example.com
+port: 443
+sni: example.com
+password: "<密码>"
+# 按实际链路填写带宽。留空时使用自动拥塞控制。
+# up: 30 Mbps
+# down: 100 Mbps
+# 多个 UDP 端口转发到同一服务端时，可用以下两行启用端口跳跃。
+# ports: "443,20000-20100"
+# hop-interval: "15-30"
+# 服务端开启 Salamander 时启用以下两行
+# obfs: salamander
+# obfs-password: "<混淆密码>"
+```
+
+```yaml
+name: tuic-v5
+type: tuic
+server: example.com
+port: 443
+sni: example.com
+uuid: "<UUID>"
+password: "<密码>"
+udp-relay-mode: native
+congestion-controller: cubic
+# 服务端支持 sing UoT 时，可启用以下选项。
+# udp-over-stream: true
+# udp-over-stream-version: 2
+```
+
+- Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持标准 Salamander、UDP 分片与重组，单个 UDP 载荷上限为 4096 字节。暂不支持 Gecko 和 Realm。
+- **Brutal** 使用 `down` 向服务端声明接收速率，`up` 指定上传目标，裸数字以 Mbps 计。认证成功后，若 `up` 大于零且服务端未要求自动探测，客户端按 `up` 与服务端非零接收上限的较小值启用 Brutal。控制器根据 RTT、确认包和丢包调整拥塞窗口及发包间隔，丢包补偿最多增加 25% 的发送速率。未指定上传速率或收到 `auto` 时使用 BBR。
+- **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
+- TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
+- **UDP over stream** 在 TUIC v4、v5 均可用。`udp-over-stream: true` 优先于 `udp-relay-mode`，同一 UDP 关联的多个目标共用一条可靠双向流。服务端需要支持 sing UoT。`udp-over-stream-version` 省略或设为 `0`、`1` 时使用 v1，设为 `2` 时发送 v2 首包请求。该模式不受原生 DATAGRAM 分片上限约束，丢包重传可能延迟后续数据包。
+- 每次 TCP 拨号或 UDP 关联单独建立一个 QUIC 会话，支持在同一 UDP 关联内切换目标。当前不跨拨号复用连接，不发送 0-RTT 数据，不支持 ECH 和客户端证书。测速时应计入完整握手的开销。
 
 ## 未实现与已知差异
 
-完整的 Go 代理栈（mihomo）体量巨大，无法在一次重写中等价移植，因此采用分阶段方案：
-
-1. **已完成**：上表四种常用协议原生实现。
-2. **当前替代方案**：其他协议（vmess、vless、hysteria2、tuic、wireguard、snell 等）在传入 `-mihomo` 时
-   为每个节点启动一个外部 mihomo 进程，通过本地 SOCKS5 转发（Go 版内部用的也是 mihomo）。端到端测试已用真实 mihomo 验证过 vmess 节点（设置 `MIAOSPEED_TEST_MIHOMO=/path/to/mihomo` 运行）；其余协议走同一条路径，但没有逐个验证。未传入时这类节点无法建立连接，测试结果为空（与 Go 版解析失败的节点表现相同）。
-3. **后续可选**：按使用频率逐个原生实现 vmess / vless 等协议，替换 sidecar。
+运行时不需要外部 mihomo 进程。尚未实现的协议（如 Hysteria v1、AnyTLS、WireGuard）列在
+[`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 其他有意或暂时的差异：
 
@@ -86,6 +162,19 @@ C++ 版新增一个参数：`-mihomo /path/to/mihomo`，用于把本地尚未原
 
 ## 兼容性验证
 
+运行真实代理互通测试还需要 Git 和 Go。测试在本机启动项目指定版本的 mihomo 作为服务端。
+未设置 `MIAOSPEED_TEST_MIHOMO` 时，CTest 跳过这些测试及依赖 mihomo 的端到端用例。
+
+```bash
+scripts/build_mihomo.sh "$PWD/build/mihomo"
+export MIAOSPEED_TEST_MIHOMO="$PWD/build/mihomo"
+ctest --test-dir build --output-on-failure -R 'Vmess|Vless|V2Ray|Vision|Reality'
+ctest --test-dir build --output-on-failure -R 'Hysteria2|Tuic'
+ctest --test-dir build --output-on-failure -L interop
+```
+
+- `tests/interop/test_mihomo_vision.cpp` 在本机启动独立的 VLESS 和 HTTPS 监听进程，验证 Vision + TLS、REALITY、REALITY + gRPC 和 Vision + REALITY 的 TCP、XUDP 与内层 TLS 回显。Vision 用例检查内层 TLS 1.3 的双向直传和 TLS 1.2 的普通转发，REALITY 用例检查错误公钥或 short-id 是否被拒绝。端到端用例另用签名请求检查 Vision + REALITY 的 HTTP 状态码和下载测速结果。
+- `tests/interop/test_mihomo_quic.cpp` 使用回环 UDP 转发器检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。
 - 端到端测试在本机启动真实的 ws / wss 服务与反向连接，运行签名请求并检查每个字段。
 - `scripts/interop_go.sh <上游目录> <build目录>` 会编译上游 Go 版服务端，并用本项目的客户端代码对它发送同样的请求；
@@ -96,7 +185,8 @@ C++ 版新增一个参数：`-mihomo /path/to/mihomo`，用于把本地尚未原
 ```
 src/core       JSON、签名、配置、日志、命令行参数、UUID、tar
 src/net        TCP/TLS/HTTP 客户端、DNS、URL
-src/vendors    Local / Clash vendor、原生代理出站、mihomo sidecar
+src/vendors    Local / Clash vendor、节点解析
+src/proxy      原生代理出站、传输层、加密与分帧
 src/macros     ping、测速、上传、STUN、GeoIP、劫持检测、脚本、sleep
 src/matrices   各测试项的结果提取与格式化
 src/engine     QuickJS 脚本运行时
@@ -104,6 +194,7 @@ src/protocol   请求 / 响应结构与编解码
 src/service    任务队列、WebSocket、会话、入站服务、反向连接、TLS
 src/cli        命令行入口
 tests/unit     单元测试          tests/e2e  端到端测试
+tests/interop  使用真实 mihomo 服务端验证原生代理出站
 docs/          Go → C++ 模块对照
 ```
 

@@ -14,7 +14,8 @@ namespace ms::proxy {
 void fill_common(Outbound& ob, const Opts& o) {
     ob.name = o.str("name");
     ob.server = o.str("server");
-    ob.port = static_cast<std::uint16_t>(o.integer("port"));
+    // A hopping outbound can supply a representative port for proxy_info().
+    if (!ob.port) ob.port = static_cast<std::uint16_t>(o.integer("port"));
 }
 
 namespace {
