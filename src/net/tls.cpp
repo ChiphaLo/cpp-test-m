@@ -4,6 +4,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#include <cctype>
 #include <mutex>
 
 #include "resources/embedded.hpp"
@@ -47,7 +48,7 @@ SSL_CTX* shared_ctx(bool embedded_only) {
     return ctx[idx];
 }
 
-class TlsStream final : public Stream {
+class TlsStream final : public TlsConn {
 public:
     TlsStream(StreamPtr inner, const TlsOptions& opt) : inner_(std::move(inner)) {
         ssl_ = SSL_new(shared_ctx(opt.embedded_roots_only));
@@ -56,6 +57,10 @@ public:
         SSL_set_bio(ssl_, rbio_, wbio_);
         SSL_set_connect_state(ssl_);
         if (opt.tls13_only) SSL_set_min_proto_version(ssl_, TLS1_3_VERSION);
+        if (opt.tls12_max) SSL_set_max_proto_version(ssl_, TLS1_2_VERSION);
+        record_mode_ = opt.record_at_a_time;
+        pin_ = opt.pin_sha256;
+        if (!opt.cert_pem.empty() && !opt.key_pem.empty()) load_client_cert(opt.cert_pem, opt.key_pem);
         if (!opt.sni.empty()) {
             SSL_set_tlsext_host_name(ssl_, opt.sni.c_str());
         }
@@ -69,10 +74,15 @@ public:
         } else {
             SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
         }
-        if (!opt.alpn.empty()) {
+        std::vector<std::string> alpns = opt.alpn_list;
+        if (alpns.empty() && !opt.alpn.empty()) alpns.push_back(opt.alpn);
+        if (!pin_.empty()) SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);  // the pin replaces chain checks
+        if (!alpns.empty()) {
             std::string wire;
-            wire.push_back(static_cast<char>(opt.alpn.size()));
-            wire += opt.alpn;
+            for (const auto& a : alpns) {
+                wire.push_back(static_cast<char>(a.size()));
+                wire += a;
+            }
             SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()),
                                 static_cast<unsigned>(wire.size()));
         }
@@ -86,7 +96,10 @@ public:
         for (;;) {
             int r = SSL_do_handshake(ssl_);
             flush(dl);
-            if (r == 1) return;
+            if (r == 1) {
+                check_pin();
+                return;
+            }
             int err = SSL_get_error(ssl_, r);
             if (err == SSL_ERROR_WANT_READ) {
                 if (!fill(dl)) throw NetError(NetError::Kind::Closed, "tls handshake: EOF");
@@ -150,7 +163,59 @@ public:
 
     std::string remote_address() const override { return inner_ ? inner_->remote_address() : std::string(); }
 
+    std::string negotiated_alpn() const override {
+        const unsigned char* p = nullptr;
+        unsigned int n = 0;
+        SSL_get0_alpn_selected(ssl_, &p, &n);
+        return p ? std::string(reinterpret_cast<const char*>(p), n) : std::string();
+    }
+    std::string take_unconsumed() override {
+        std::string out;
+        char buf[16384];
+        int n;
+        while ((n = BIO_read(rbio_, buf, sizeof buf)) > 0) out.append(buf, static_cast<std::size_t>(n));
+        out += pending_;
+        pending_.clear();
+        return out;
+    }
+    Stream& inner() override { return *inner_; }
+
 private:
+    void load_client_cert(const std::string& cert, const std::string& key) {
+        BIO* cb = BIO_new_mem_buf(cert.data(), static_cast<int>(cert.size()));
+        X509* x = PEM_read_bio_X509(cb, nullptr, nullptr, nullptr);
+        BIO_free(cb);
+        BIO* kb = BIO_new_mem_buf(key.data(), static_cast<int>(key.size()));
+        EVP_PKEY* k = PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr);
+        BIO_free(kb);
+        if (x && k) {
+            SSL_use_certificate(ssl_, x);
+            SSL_use_PrivateKey(ssl_, k);
+        }
+        X509_free(x);
+        EVP_PKEY_free(k);
+        ERR_clear_error();
+    }
+    void check_pin() {
+        if (pin_.empty()) return;
+        X509* peer = SSL_get1_peer_certificate(ssl_);
+        if (!peer) throw NetError(NetError::Kind::Protocol, "tls: no peer certificate to pin");
+        unsigned char md[32];
+        unsigned int n = 0;
+        X509_digest(peer, EVP_sha256(), md, &n);
+        X509_free(peer);
+        static const char* hex = "0123456789abcdef";
+        std::string got;
+        for (unsigned i = 0; i < n; ++i) {
+            got.push_back(hex[md[i] >> 4]);
+            got.push_back(hex[md[i] & 15]);
+        }
+        std::string want;
+        for (char c : pin_)
+            if (c != ':' && c != ' ') want.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        if (got != want) throw NetError(NetError::Kind::Protocol, "tls: certificate fingerprint mismatch");
+    }
+
     void flush(Deadline dl) {
         char buf[16384];
         int n;
@@ -158,6 +223,23 @@ private:
     }
     bool fill(Deadline dl) {
         char buf[16384];
+        if (record_mode_) {
+            // Exactly one TLS record: 5-byte header then the body.
+            while (pending_.size() < 5) {
+                std::size_t got = inner_->read_some(buf, sizeof buf, dl);
+                if (got == 0) return false;
+                pending_.append(buf, got);
+            }
+            const std::size_t len = 5 + ((static_cast<unsigned char>(pending_[3]) << 8) | static_cast<unsigned char>(pending_[4]));
+            while (pending_.size() < len) {
+                std::size_t got = inner_->read_some(buf, sizeof buf, dl);
+                if (got == 0) return false;
+                pending_.append(buf, got);
+            }
+            BIO_write(rbio_, pending_.data(), static_cast<int>(len));
+            pending_.erase(0, len);
+            return true;
+        }
         std::size_t got = inner_->read_some(buf, sizeof buf, dl);
         if (got == 0) return false;
         BIO_write(rbio_, buf, static_cast<int>(got));
@@ -168,6 +250,9 @@ private:
     SSL* ssl_ = nullptr;
     BIO* rbio_ = nullptr;
     BIO* wbio_ = nullptr;
+    bool record_mode_ = false;
+    std::string pending_;
+    std::string pin_;
 };
 
 }  // namespace

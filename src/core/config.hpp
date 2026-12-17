@@ -28,7 +28,6 @@ struct GlobalConfig {
     // Extensions of the C++ port
     std::string TLSCertFile;   // -mtls certificate (PEM); generated when empty
     std::string TLSKeyFile;
-    std::string MihomoPath;    // optional external mihomo sidecar for unsupported protocols
 
     bool in_whitelist(const std::string& invoker) const;
     bool validate_ws_path(const std::string& path) const { return path == Path; }

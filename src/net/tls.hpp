@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "net/stream.hpp"
 
@@ -14,6 +15,24 @@ struct TlsOptions {
     bool tls13_only = false;    // MinVersion: TLS 1.3
     std::string alpn;           // e.g. "http/1.1"; empty = none
     bool embedded_roots_only = false;  // only the bundled CA list (preconfigs)
+    std::vector<std::string> alpn_list;  // used when non-empty (instead of `alpn`)
+    std::string pin_sha256;     // hex SHA-256 of the leaf certificate (mihomo "fingerprint")
+    std::string cert_pem, key_pem;  // client certificate for mutual TLS
+    bool tls12_max = false;     // MaxVersion: TLS 1.2
+    // Feed the TLS engine one record at a time, so that bytes following a
+    // record stay unread in the inner stream (needed by XTLS Vision).
+    bool record_at_a_time = false;
+};
+
+// Extra access to an established TLS stream created by tls_client.
+class TlsConn : public Stream {
+public:
+    virtual std::string negotiated_alpn() const = 0;
+    // Bytes received from the inner stream that the TLS engine has not
+    // consumed yet; only meaningful with record_at_a_time.
+    virtual std::string take_unconsumed() = 0;
+    // The stream below TLS (still owned by this object).
+    virtual Stream& inner() = 0;
 };
 
 // Performs the handshake (bounded by `dl`) and returns the TLS stream that

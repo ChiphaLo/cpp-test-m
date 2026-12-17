@@ -16,7 +16,7 @@ ClashVendor::ClashVendor(std::string name, std::string payload) : name_(std::mov
     if (blank(payload_)) return;
     try {
         YAML::Node node = YAML::Load(payload_);
-        outbound_ = make_outbound(node, error_);
+        outbound_ = proxy::make_outbound(node, error_);
         // Like extractFirstProxy: only proxy types known to interfaces.Parse.
         if (outbound_ && parse_proxy_type(outbound_->type_name()) == "Invalid") outbound_.reset();
     } catch (const std::exception& e) {

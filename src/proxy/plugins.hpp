@@ -1,0 +1,56 @@
+// Stream obfuscation layers used by Shadowsocks plugins and by the
+// protocols that share them (simple-obfs, ShadowTLS, Restls, JLS, kcptun).
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "proxy/base.hpp"
+
+namespace ms::proxy {
+
+// simple-obfs (obfs-local) TLS and HTTP modes.
+StreamPtr simple_obfs_tls(StreamPtr s, const std::string& host);
+StreamPtr simple_obfs_http(StreamPtr s, const std::string& host, const std::string& port);
+
+struct ShadowTlsOptions {
+    std::string password;
+    std::string host;
+    std::string fingerprint;
+    std::string certificate, private_key;
+    std::string client_fingerprint;
+    bool skip_verify = false;
+    int version = 2;
+    std::vector<std::string> alpn{"h2", "http/1.1"};
+};
+ShadowTlsOptions parse_shadow_tls(const Opts& po, const std::string& client_fingerprint);
+StreamPtr shadow_tls_client(StreamPtr s, const ShadowTlsOptions& o, Deadline dl);
+
+struct RestlsOptions {
+    std::string password, host, version_hint, script, fingerprint, client_fingerprint;
+    bool skip_verify = false;
+};
+RestlsOptions parse_restls(const Opts& po, const std::string& client_fingerprint);
+StreamPtr restls_client(StreamPtr s, const RestlsOptions& o, Deadline dl);
+
+struct JlsOptions {
+    std::string host, username, password;
+    std::vector<std::string> alpn;
+};
+JlsOptions parse_jls(const Opts& po);
+StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl);
+
+struct KcptunOptions {
+    std::string key = "it's a secrect";
+    std::string crypt = "aes";
+    std::string mode = "fast";
+    int mtu = 1350, sndwnd = 128, rcvwnd = 512, datashard = 10, parityshard = 3;
+    bool nocomp = false, acknodelay = false;
+    int nodelay = 0, interval = 50, resend = 0, nc = 0;
+    int smuxver = 1, smuxbuf = 4194304, framesize = 8192, streambuf = 2097152, keepalive = 10;
+};
+KcptunOptions parse_kcptun(const Opts& po);
+StreamPtr kcptun_dial(const KcptunOptions& o, const std::string& server, std::uint16_t port, const Opts& dial,
+                      Deadline dl);
+
+}  // namespace ms::proxy

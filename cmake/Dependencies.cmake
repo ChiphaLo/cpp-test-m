@@ -60,6 +60,43 @@ add_library(miaospeed_quickjs INTERFACE)
 target_link_libraries(miaospeed_quickjs INTERFACE qjs)
 add_library(miaospeed::quickjs ALIAS miaospeed_quickjs)
 
+# BLAKE3 (Shadowsocks 2022 key derivation). The official C library.
+find_package(BLAKE3 QUIET CONFIG)
+if(NOT TARGET BLAKE3::blake3)
+    set(BLAKE3_USE_TBB OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(blake3
+        GIT_REPOSITORY https://github.com/BLAKE3-team/BLAKE3.git
+        GIT_TAG 1.5.4
+        GIT_SHALLOW ON
+        SOURCE_SUBDIR c
+        EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(blake3)
+endif()
+
+# nghttp2 (HTTP/2 framing for the h2 and gRPC transports).
+find_path(NGHTTP2_INCLUDE_DIR nghttp2/nghttp2.h)
+find_library(NGHTTP2_LIBRARY nghttp2)
+add_library(miaospeed_nghttp2 INTERFACE)
+if(NGHTTP2_INCLUDE_DIR AND NGHTTP2_LIBRARY)
+    target_include_directories(miaospeed_nghttp2 INTERFACE ${NGHTTP2_INCLUDE_DIR})
+    target_link_libraries(miaospeed_nghttp2 INTERFACE ${NGHTTP2_LIBRARY})
+else()
+    message(STATUS "nghttp2 not found, fetching it")
+    set(ENABLE_LIB_ONLY ON CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+    set(ENABLE_DOC OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(nghttp2
+        GIT_REPOSITORY https://github.com/nghttp2/nghttp2.git
+        GIT_TAG v1.64.0
+        GIT_SHALLOW ON
+        EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(nghttp2)
+    target_link_libraries(miaospeed_nghttp2 INTERFACE nghttp2_static)
+    target_compile_definitions(miaospeed_nghttp2 INTERFACE NGHTTP2_STATICLIB)
+endif()
+add_library(miaospeed::nghttp2 ALIAS miaospeed_nghttp2)
+
 if(MIAOSPEED_WITH_MAXMINDDB)
     find_path(MAXMINDDB_INCLUDE_DIR maxminddb.h)
     find_library(MAXMINDDB_LIBRARY maxminddb)

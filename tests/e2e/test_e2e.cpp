@@ -21,7 +21,6 @@
 #include "service/reverse.hpp"
 #include "service/server.hpp"
 #include "service/session.hpp"
-#include "vendors/mihomo_sidecar.hpp"
 
 using namespace ms;
 using namespace std::chrono_literals;
@@ -298,10 +297,9 @@ TEST(Interop, ExternalServer) {
     EXPECT_EQ(run_session(*d2.conn, bad).error, "cannot verify the request, please check your token");
 }
 
-// A vmess node (no native outbound in the C++ port) through the optional
-// mihomo sidecar. Needs a mihomo binary: MIAOSPEED_TEST_MIHOMO=/path/to/mihomo.
-// A second mihomo process plays the vmess server.
-TEST_F(E2E, VmessThroughMihomoSidecar) {
+// A full session over a vmess node, with a real mihomo process as the vmess
+// server. Needs a mihomo binary: MIAOSPEED_TEST_MIHOMO=/path/to/mihomo.
+TEST_F(E2E, VmessAgainstMihomoServer) {
     const char* mihomo = std::getenv("MIAOSPEED_TEST_MIHOMO");
     if (!mihomo || !*mihomo) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-111111111111";
@@ -332,7 +330,6 @@ TEST_F(E2E, VmessThroughMihomoSidecar) {
     }
     ASSERT_TRUE(up) << "vmess server did not start";
 
-    vendors::mihomo_path() = mihomo;
     if (std::getenv("MIAOSPEED_TEST_DEBUG")) log::set_level(log::Level::Debug);
     auto target = make_target();
     service::Server server;
@@ -347,7 +344,6 @@ TEST_F(E2E, VmessThroughMihomoSidecar) {
     ASSERT_TRUE(conn.conn) << conn.error;
     auto c = run_session(*conn.conn, req);
     server.stop();
-    vendors::mihomo_path().clear();
     ::kill(pid, SIGTERM);
     ::waitpid(pid, nullptr, 0);
     std::filesystem::remove_all(dir);

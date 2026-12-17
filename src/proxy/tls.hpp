@@ -1,0 +1,49 @@
+// TLS options shared by the proxy protocols (mihomo's tlsC options): SNI,
+// ALPN, skip-cert-verify, certificate pinning, client certificates,
+// REALITY and ECH.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "proxy/base.hpp"
+
+namespace ms::proxy {
+
+struct RealityConfig {
+    bool enabled = false;
+    std::string public_key;  // 32 bytes (decoded from base64url)
+    std::string short_id;    // up to 8 bytes (decoded from hex)
+    bool support_x25519mlkem768 = false;
+};
+
+struct EchConfig {
+    bool enabled = false;
+    std::string config_list;  // raw ECHConfigList (decoded from base64)
+};
+
+struct TlsConfig {
+    bool enabled = false;
+    std::string sni;
+    std::vector<std::string> alpn;
+    bool skip_verify = false;
+    std::string fingerprint;         // SHA-256 pin of the server certificate (hex)
+    std::string client_fingerprint;  // uTLS profile name (chrome, firefox, ...)
+    std::string certificate, private_key;
+    RealityConfig reality;
+    EchConfig ech;
+    bool record_at_a_time = false;   // set by Vision
+};
+
+// Reads the common TLS fields of a proxy map. `sni_key` is the option that
+// names the server name ("servername" for vmess/vless, "sni" for trojan
+// and others).
+TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_key = "servername");
+
+// Reads a ws-opts/plugin style certificate option: a PEM string or a path.
+std::string load_pem_option(const std::string& v);
+
+// Performs the TLS (or REALITY) handshake over `s`.
+StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl);
+
+}  // namespace ms::proxy

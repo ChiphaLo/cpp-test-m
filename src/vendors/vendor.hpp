@@ -1,9 +1,8 @@
 // Vendors provide connections for the macros (interfaces/vendor.go).
 //
 //  * Local   - direct connections from this machine.
-//  * Clash   - one proxy node given as a Clash/mihomo YAML snippet. Common
-//              protocols are implemented natively (see outbound.hpp); the
-//              rest can be delegated to an external mihomo process.
+//  * Clash   - one proxy node given as a Clash/mihomo YAML snippet. Every
+//              protocol is implemented natively (see proxy/base.hpp).
 //  * Invalid - anything else; never operational.
 #pragma once
 

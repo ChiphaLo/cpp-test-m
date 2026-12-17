@@ -4,7 +4,7 @@
 
 #include <mutex>
 
-#include "vendors/outbound.hpp"
+#include "proxy/base.hpp"
 #include "vendors/vendor.hpp"
 
 namespace ms::vendors {
@@ -25,7 +25,7 @@ public:
 private:
     std::string name_;
     std::string payload_;
-    OutboundPtr outbound_;
+    proxy::OutboundPtr outbound_;
     std::string error_;
 };
 

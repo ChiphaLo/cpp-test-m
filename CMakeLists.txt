@@ -86,6 +86,8 @@ target_link_libraries(miaospeed_lib PUBLIC
     ZLIB::ZLIB
     yaml-cpp::yaml-cpp
     miaospeed::quickjs
+    miaospeed::nghttp2
+    BLAKE3::blake3
     Threads::Threads)
 if(MIAOSPEED_WITH_MAXMINDDB AND TARGET miaospeed::maxminddb)
     target_link_libraries(miaospeed_lib PUBLIC miaospeed::maxminddb)

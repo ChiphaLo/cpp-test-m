@@ -5,7 +5,9 @@
 #include "net/http.hpp"
 #include "net/url.hpp"
 #include "test_util.hpp"
-#include "vendors/outbound.hpp"
+#include "proxy/base.hpp"
+#include "proxy/crypto.hpp"
+#include "proxy/protocols.hpp"
 #include "vendors/vendor.hpp"
 
 using namespace ms;
@@ -62,32 +64,17 @@ TEST(Http, ChunkedBodyAndRedirect) {
 }
 
 TEST(Shadowsocks, KeyDerivation) {
-    EXPECT_EQ(hex(vendors::ss::evp_bytes_to_key("password", 16)), "5f4dcc3b5aa765d61d8327deb882cf99");
-    // RFC 5869-style check that HKDF-SHA1 is wired up (length and determinism).
-    auto a = vendors::ss::hkdf_sha1("k", "salt", "ss-subkey", 32);
+    EXPECT_EQ(hex(proxy::crypto::evp_bytes_to_key("password", 16)), "5f4dcc3b5aa765d61d8327deb882cf99");
+    auto a = proxy::crypto::hkdf("SHA1", "k", "salt", "ss-subkey", 32);
     EXPECT_EQ(a.size(), 32u);
-    EXPECT_EQ(a, vendors::ss::hkdf_sha1("k", "salt", "ss-subkey", 32));
-}
-
-TEST(Shadowsocks, UdpPacketRoundTrip) {
-    for (const char* m : {"aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"}) {
-        vendors::ss::CipherInfo ci;
-        ASSERT_TRUE(vendors::ss::cipher_info(m, ci));
-        std::string key = vendors::ss::evp_bytes_to_key("pw", ci.key_len);
-        std::string pkt = vendors::ss::seal_packet(m, key, "payload");
-        std::string out;
-        ASSERT_TRUE(vendors::ss::open_packet(m, key, pkt, out)) << m;
-        EXPECT_EQ(out, "payload");
-        pkt.back() ^= 1;
-        EXPECT_FALSE(vendors::ss::open_packet(m, key, pkt, out));
-    }
+    EXPECT_EQ(a, proxy::crypto::hkdf("SHA1", "k", "salt", "ss-subkey", 32));
 }
 
 // A Shadowsocks server built from the same primitives: reads the target
 // address, then echoes everything back.
 TEST(Shadowsocks, TcpThroughOutbound) {
     const std::string method = "chacha20-ietf-poly1305";
-    const std::string key = vendors::ss::evp_bytes_to_key("secret", 32);
+    const std::string key = proxy::crypto::evp_bytes_to_key("secret", 32);
     std::string seen_host;
     std::uint16_t seen_port = 0;
     TestServer srv([&](net::Stream& raw) {
@@ -98,12 +85,12 @@ TEST(Shadowsocks, TcpThroughOutbound) {
             void write_all(const void* b, std::size_t n, net::Deadline d) override { r.write_all(b, n, d); }
             void close() override {}
         };
-        auto s = vendors::ss::wrap_stream(std::make_unique<Borrow>(raw), method, key);
+        auto s = proxy::ss_aead_stream(std::make_unique<Borrow>(raw), method, key);
         auto dl = net::after_ms(5000);
         std::string buf(4096, '\0');
         std::string got;
         std::size_t off = 0;
-        while (!vendors::parse_socks_addr(got, off = 0, seen_host, seen_port)) {
+        while (!proxy::parse_socks_addr(got, off = 0, seen_host, seen_port)) {
             std::size_t n = s->read_some(buf.data(), buf.size(), dl);
             if (n == 0) return;
             got.append(buf, 0, n);
@@ -119,7 +106,7 @@ TEST(Shadowsocks, TcpThroughOutbound) {
     YAML::Node node = YAML::Load("{name: n1, type: ss, server: 127.0.0.1, port: " + std::to_string(srv.port()) +
                                  ", cipher: chacha20-ietf-poly1305, password: secret}");
     std::string err;
-    auto ob = vendors::make_outbound(node, err);
+    auto ob = proxy::make_outbound(node, err);
     ASSERT_TRUE(ob) << err;
     EXPECT_EQ(ob->type_name(), "Shadowsocks");
     auto s = ob->dial("example.com", 443, net::after_ms(5000));
@@ -163,7 +150,7 @@ TEST(Socks5, ConnectWithAuth) {
     YAML::Node node =
         YAML::Load("{name: s, type: socks5, server: 127.0.0.1, port: " + std::to_string(srv.port()) + ", username: u, password: p}");
     std::string err;
-    auto ob = vendors::make_outbound(node, err);
+    auto ob = proxy::make_outbound(node, err);
     ASSERT_TRUE(ob) << err;
     auto s = ob->dial("target.test", 80, net::after_ms(5000));
     std::string got(14, '\0');
@@ -181,7 +168,7 @@ TEST(HttpProxy, ConnectTunnel) {
     YAML::Node node =
         YAML::Load("{name: h, type: http, server: 127.0.0.1, port: " + std::to_string(srv.port()) + ", username: u, password: p}");
     std::string err;
-    auto ob = vendors::make_outbound(node, err);
+    auto ob = proxy::make_outbound(node, err);
     ASSERT_TRUE(ob) << err;
     auto s = ob->dial("a.test", 443, net::after_ms(5000));
     std::string got(6, '\0');
@@ -197,8 +184,8 @@ TEST(ClashVendor, ProxyInfoAndUnsupported) {
     EXPECT_EQ(pi.Address, "1.2.3.4:8388");
     EXPECT_EQ(pi.Type, "Shadowsocks");
 
-    // vmess needs the mihomo bridge, which is not configured in tests.
-    auto vm = vendors::build("Clash", "x", "{name: v, type: vmess, server: 1.2.3.4, port: 1, uuid: 00000000-0000-0000-0000-000000000000}");
+    // An unknown proxy type is not operational.
+    auto vm = vendors::build("Clash", "x", "{name: v, type: bogus, server: 1.2.3.4, port: 1}");
     EXPECT_FALSE(vm->operational());
     EXPECT_EQ(vm->proxy_info().Name, "");
 

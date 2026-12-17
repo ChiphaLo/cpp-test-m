@@ -26,7 +26,6 @@
 #include "service/server.hpp"
 #include "service/session.hpp"
 #include "service/tls_server.hpp"
-#include "vendors/mihomo_sidecar.hpp"
 #include "vendors/vendor.hpp"
 
 using namespace ms;
@@ -186,8 +185,6 @@ int run_server(const std::vector<std::string>& args) {
                 "wss://panel.example.com/reverse. Repeat the flag (or separate the urls with a comma) to serve "
                 "several endpoints. Useful when this host has no public ip",
                 [&](const std::string& v) { connect.push_back(v); });
-    fs.string_var(cfg.MihomoPath, "mihomo", "",
-                  "C++ build only: path of a mihomo binary, used for proxy protocols without a native implementation");
     common_flags(fs, verbose);
     parse_or_exit(fs, args);
     apply_common(verbose);
@@ -271,7 +268,6 @@ int run_server(const std::vector<std::string>& args) {
     }
     if (!cfg.PprofBinder.empty())
         log::warn("MiaoSpeed PProf | profiling is not available in the C++ build, ignoring -pprof");
-    vendors::mihomo_path() = cfg.MihomoPath;
 
     try {
         macros::geo::load_maxmind(cfg.MaxmindDB);
