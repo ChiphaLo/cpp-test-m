@@ -13,10 +13,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build libssl-dev zlib1g-dev \
-            libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev
+            libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev libnghttp2-dev libssh2-1-dev
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build the mihomo interop server
+        run: scripts/build_mihomo.sh "$RUNNER_TEMP/mihomo"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
+      - name: Unit and e2e tests
+        run: ctest --test-dir build --output-on-failure -LE interop
+      - name: Interop tests against mihomo
+        env:
+          MIAOSPEED_TEST_MIHOMO: ${{ runner.temp }}/mihomo
+        run: ctest --test-dir build --output-on-failure -L interop -j4
