@@ -9,7 +9,6 @@ namespace ms::proxy {
         return nullptr;                                          \
     }
 
-MS_PENDING(make_ssh, "SSH")
 MS_PENDING(make_hysteria, "Hysteria")
 #ifndef MIAOSPEED_HAVE_QUIC
 OutboundPtr make_hysteria2(const Opts&, std::string& err) {

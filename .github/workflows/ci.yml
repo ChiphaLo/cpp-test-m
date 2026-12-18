@@ -22,6 +22,8 @@ jobs:
           cache: false
       - name: Build the mihomo interop server
         run: scripts/build_mihomo.sh "$RUNNER_TEMP/mihomo"
+      - name: Build the SSH interop server
+        run: scripts/build_test_sshd.sh "$RUNNER_TEMP/sshd"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -33,4 +35,5 @@ jobs:
       - name: Interop tests against mihomo
         env:
           MIAOSPEED_TEST_MIHOMO: ${{ runner.temp }}/mihomo
+          MIAOSPEED_TEST_SSHD: ${{ runner.temp }}/sshd
         run: ctest --test-dir build --output-on-failure -L interop -j4
