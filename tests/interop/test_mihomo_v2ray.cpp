@@ -109,4 +109,36 @@ TEST(MihomoVless, Grpc) {
     run_case({"vless-grpc", kVlessIn + kGrpcIn + "}", kVlessOut + kGrpcOut + "}", true});
 }
 
+TEST(MihomoVless, XhttpStreamOne) {
+    const std::string in = kVlessIn + kTlsIn + ", xhttp-config: {path: /xhttp, host: example.com, mode: stream-one}}";
+    const std::string out = kVlessOut + kTlsOut +
+                            ", network: xhttp, xhttp-opts: {path: /xhttp, host: example.com, mode: stream-one, "
+                            "x-padding-bytes: '100'} }";
+    run_case({"vless-xhttp-stream-one", in, out, false, 65536});
+}
+
+TEST(MihomoVless, XhttpStreamUp) {
+    const std::string in = kVlessIn + kTlsIn +
+                           ", xhttp-config: {path: /xhttp, host: example.com, mode: stream-up}}";
+    const std::string out = kVlessOut + kTlsOut +
+                            ", network: xhttp, xhttp-opts: {path: /xhttp, host: example.com, mode: stream-up, "
+                            "x-padding-bytes: '100'} }";
+    run_case({"vless-xhttp-stream-up", in, out, false, 65536});
+}
+
+TEST(MihomoVless, XhttpPacketUp) {
+    const std::string in = kVlessIn + kTlsIn +
+                           ", xhttp-config: {path: /xhttp, host: example.com, mode: packet-up}}";
+    const std::string out = kVlessOut + kTlsOut +
+                            ", network: xhttp, xhttp-opts: {path: /xhttp, host: example.com, mode: packet-up, "
+                            "x-padding-bytes: '100', sc-max-each-post-bytes: '8192'} }";
+    run_case({"vless-xhttp-packet-up", in, out, false, 65536});
+}
+
+TEST(MihomoVless, SingMuxSmuxTcp) {
+    const std::string in = kVlessIn + kTlsIn + "}";
+    const std::string out = kVlessOut + kTlsOut + ", smux: {enabled: true, protocol: smux, only-tcp: true}}";
+    run_case({"vless-sing-mux-smux", in, out, false, 65536});
+}
+
 }  // namespace

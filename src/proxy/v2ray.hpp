@@ -8,6 +8,9 @@ namespace ms::proxy {
 enum class V2Command : unsigned char { Tcp = 1, Udp = 2, Mux = 3 };
 inline constexpr std::size_t kVmessWriteChunk = 15000;  // sing-vmess WriteChunkSize
 
+// mihomo's UUIDMap and sing-vmess map custom IDs to UUIDv5(nil, id).
+std::string map_user_id(const std::string& id);
+
 inline void check_vmess_packet_size(std::size_t n) {
     if (n == 0 || n > kVmessWriteChunk) fail("vmess: invalid UDP packet size");
 }

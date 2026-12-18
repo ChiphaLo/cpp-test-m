@@ -29,6 +29,7 @@ OutboundPtr make_sudoku(const Opts& o, std::string& err);
 OutboundPtr make_gost_relay(const Opts& o, std::string& err);
 OutboundPtr make_x365(const Opts& o, std::string& err);
 OutboundPtr make_miu(const Opts& o, std::string& err);
+StreamPtr x365_stream(StreamPtr inner, const std::string& uuid, const std::string& host, std::uint16_t port);
 
 // Shadowsocks AEAD stream framing (also used by trojan-go's ss-opts and
 // by the obfs layers that wrap a Shadowsocks stream). `key` is the master

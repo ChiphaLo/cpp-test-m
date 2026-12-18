@@ -145,4 +145,12 @@ TEST(MihomoHttp, OverTls) {
               "skip-cert-verify: true}"});
 }
 
+TEST(MihomoTrustTunnel, Http2ConnectTcp) {
+    const std::string in = "{name: trust, type: trusttunnel, listen: 127.0.0.1, port: {PORT}, "
+                           "users: [{username: user, password: pass}], certificate: {CERT}, private-key: {KEY}}";
+    const std::string out = "{name: trust, type: trusttunnel, server: 127.0.0.1, port: {PORT}, "
+                            "username: user, password: pass, skip-cert-verify: true}";
+    run_case({"trusttunnel-h2-connect", in, out, false, 65536});
+}
+
 }  // namespace

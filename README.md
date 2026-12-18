@@ -57,12 +57,17 @@ ctest --test-dir build --output-on-failure
 - **测试项**：全部上游 matrix —— `TEST_PING_*`、`TEST_HTTP_CODE`、`SPEED_*` / `USPEED_*`、`UDP_TYPE`（STUN NAT 类型）、
   `GEOIP_INBOUND` / `GEOIP_OUTBOUND`（在线查询或本地 mmdb）、`TEST_HIJACK_DETECTION`、`TEST_SCRIPT`、`DEBUG_SLEEP`。
 - **脚本引擎**：QuickJS-ng 运行上游的 `predefined.js`、默认 GeoIP / IP 脚本，提供 `print`、`console`、`fetch`、`netcat` 等宿主函数。
-- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、Hysteria2 和 TUIC。
+- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、GostRelay、X365、Hysteria2 和 TUIC。
 - **命令行**：`server` / `script` / `misc` / `-version`，参数解析行为与 Go `flag` 包一致。
 
 ## VMess 与 VLESS 的支持范围
 
-两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`h2`、`grpc` 和 TLS。
+两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`httpupgrade`、`h2`、`grpc`、`xhttp` 和 TLS。
+`httpupgrade` 使用 HTTP/1.1 Upgrade 建立不带 WebSocket 分帧的双向字节流；可通过 `httpupgrade-opts.host`、`path` 和 `headers` 配置请求。
+`xhttp` 支持 HTTP/2 `stream-one`、基础 `stream-up`（独立 GET 下行与 POST 上行）和 `packet-up`（每次写入独立 POST）。当前只支持默认 path session/sequence、body uplink、POST 和 repeat-x padding；自定义 download/reuse settings、obfs padding、HTTP/1.1 与 HTTP/3 尚未实现。
+VLESS/VMess 的 `smux` 当前支持 sing-mux `protocol: smux` 的单连接 TCP 封装；默认 `h2mux`、`yamux`、会话复用、padding、brutal 与 UDP 均尚未实现。
+GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
+TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 基础模式；当前不支持 UDP/ICMP、QUIC、连接池/健康检查或 ECH。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
 
 | 协议 | 配置 | 开启 `udp: true` 后 |
@@ -144,8 +149,10 @@ congestion-controller: cubic
 
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议（如 Hysteria v1、AnyTLS、WireGuard）列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 Hysteria v1、WireGuard、OpenVPN、Mieru、Sudoku、Miu、ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
+
+传输层方面，sing-mux 限于上文所述的 smux 单连接 TCP 模式；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
 
 其他有意或暂时的差异：
 

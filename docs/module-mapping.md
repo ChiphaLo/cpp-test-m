@@ -94,4 +94,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 见 `src/proxy/pending.cpp`。不支持的节点在解析阶段返回错误 |
+| mihomo 中其余协议的原生实现 | 当前仍未实现 Hysteria v1、WireGuard、OpenVPN、Mieru、Sudoku、Miu、ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 支持 HTTP/2 stream-one、stream-up 与 packet-up 选项子集，sing-mux 仅支持 smux TCP 子集 |

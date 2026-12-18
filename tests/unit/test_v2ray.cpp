@@ -25,11 +25,29 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     EXPECT_EQ(vl->addr(), "127.0.0.1:443");
     EXPECT_FALSE(vl->supports_udp());
     EXPECT_THROW(vl->listen_packet(net::after_ms(100)), net::NetError);
+    auto upgrade = node(443, "vless, uuid: user, network: httpupgrade, httpupgrade-opts: {path: /raw}", err);
+    ASSERT_TRUE(upgrade) << err;
+    auto xhttp = node(443, "vless, uuid: user, tls: true, network: xhttp, xhttp-opts: {mode: stream-one}", err);
+    ASSERT_TRUE(xhttp) << err;
+    auto xhttp_split = node(443, "vless, uuid: user, tls: true, network: xhttp, xhttp-opts: {mode: stream-up}", err);
+    ASSERT_TRUE(xhttp_split) << err;
+    auto xhttp_packet = node(443, "vless, uuid: user, tls: true, network: xhttp, xhttp-opts: {mode: packet-up}", err);
+    ASSERT_TRUE(xhttp_packet) << err;
+    err.clear();
+    EXPECT_FALSE(node(443, "vless, uuid: user, network: xhttp, xhttp-opts: {mode: stream-one}", err));
+    EXPECT_NE(err.find("tls: true"), std::string::npos);
+    auto mux = node(443, "vless, uuid: user, smux: {enabled: true, protocol: smux}", err);
+    ASSERT_TRUE(mux) << err;
+    EXPECT_FALSE(mux->supports_udp());
+    err.clear();
+    EXPECT_FALSE(node(443, "vless, uuid: user, smux: {enabled: true}", err));
+    EXPECT_NE(err.find("protocol: smux"), std::string::npos);
 
     for (auto options : {"vmess", "vless", "vmess, uuid: user, alterId: 1", "vmess, uuid: user, cipher: aes-128-cfb",
                          "vmess, uuid: user, authenticated-length: true", "vmess, uuid: user, global-padding: true",
                          "vless, uuid: user, flow: xtls-rprx-vision", "vless, uuid: user, encryption: invalid",
                          "vless, uuid: user, packet-encoding: packetaddr", "vless, uuid: user, network: invalid",
+                         "vless, uuid: user, tls: true, ech-opts: {enable: true}",
                          "vless, uuid: user, tls: true, reality-opts: {public-key: abc}"}) {
         SCOPED_TRACE(options);
         err.clear();

@@ -74,6 +74,9 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
     if (e.valid() && e.boolean("enable")) {
         c.ech.enabled = true;
         c.ech.config_list = base64_decode_any(e.str("config"));
+        // ECH is not implemented by this TLS client. Reject it during
+        // configuration rather than silently sending the public SNI.
+        fail("ECH is not supported in this build");
     }
     if (o.valid() && o.node()["reality-opts"].IsDefined()) {
         c.reality = parse_reality(o.sub("reality-opts"));
@@ -130,10 +133,7 @@ StreamPtr reality_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
 
 StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     if (cfg.reality.enabled) return reality_handshake(std::move(s), cfg, dl);
-    if (cfg.ech.enabled) {
-        // TODO(ech): Encrypted ClientHello needs HPKE in the handshake; the
-        // connection proceeds with the public SNI.
-    }
+    if (cfg.ech.enabled) fail("ECH is not supported in this build");
     net::TlsOptions o;
     o.sni = cfg.sni;
     o.verify = !cfg.skip_verify;

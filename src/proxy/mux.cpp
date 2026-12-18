@@ -1,6 +1,7 @@
 #include "proxy/mux.hpp"
 
 #include <cstring>
+#include <memory>
 
 namespace ms::proxy {
 
@@ -168,12 +169,75 @@ private:
     std::uint32_t peer_consumed_ = 0, peer_window_ = kWindow;
 };
 
+class SingMuxOpenStream final : public net::Stream {
+public:
+    SingMuxOpenStream(StreamPtr stream, std::string destination)
+        : stream_(std::move(stream)), destination_(std::move(destination)) {}
+
+    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        if (!response_read_) {
+            unsigned char status = 0;
+            stream_->read_exact(&status, 1, dl);
+            if (status == 1) {
+                std::string length_bytes;
+                for (int i = 0; i < 10; ++i) {
+                    unsigned char byte = 0;
+                    stream_->read_exact(&byte, 1, dl);
+                    length_bytes.push_back(static_cast<char>(byte));
+                    if ((byte & 0x80) == 0) break;
+                    if (i == 9) fail("sing-mux: invalid error string length");
+                }
+                std::uint64_t length = 0;
+                int shift = 0;
+                for (unsigned char byte : length_bytes) {
+                    length |= std::uint64_t(byte & 0x7f) << shift;
+                    shift += 7;
+                }
+                if (length > 4096) fail("sing-mux: remote error is too large");
+                std::string message(static_cast<std::size_t>(length), '\0');
+                if (!message.empty()) stream_->read_exact(message.data(), message.size(), dl);
+                fail("sing-mux: " + message);
+            }
+            if (status != 0) fail("sing-mux: invalid response status");
+            response_read_ = true;
+        }
+        return stream_->read_some(buf, n, dl);
+    }
+
+    void write_all(const void* buf, std::size_t n, Deadline dl) override {
+        if (request_written_) {
+            stream_->write_all(buf, n, dl);
+            return;
+        }
+        request_written_ = true;
+        std::string request("\0\0", 2);  // TCP request flags
+        request += destination_;
+        request.append(static_cast<const char*>(buf), n);
+        stream_->write_all(request, dl);
+    }
+
+    void close() override { stream_->close(); }
+    std::string remote_address() const override { return stream_->remote_address(); }
+
+private:
+    StreamPtr stream_;
+    std::string destination_;
+    bool request_written_ = false, response_read_ = false;
+};
+
 }  // namespace
 
 StreamPtr mux_cool_client(StreamPtr s) { return std::make_unique<MuxCool>(std::move(s)); }
 
 StreamPtr smux_client(StreamPtr s, int version, Deadline dl) {
     return std::make_unique<Smux>(std::move(s), version == 2 ? 2 : 1, dl);
+}
+
+StreamPtr sing_mux_smux_client(StreamPtr s, const std::string& host, std::uint16_t port, Deadline dl) {
+    // sing-mux v0 session preface: protocol version 0, smux protocol 0.
+    s->write_all(std::string("\0\0", 2), dl);
+    StreamPtr carrier = smux_client(std::move(s), 1, dl);
+    return std::make_unique<SingMuxOpenStream>(std::move(carrier), socks_addr(host, port));
 }
 
 }  // namespace ms::proxy
