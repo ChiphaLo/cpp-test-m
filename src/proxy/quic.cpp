@@ -121,7 +121,7 @@ public:
         p.initial_max_stream_data_uni = kMaxUni;
         p.initial_max_stream_data_bidi_local = kMaxBuffered;
         p.initial_max_data = 2 * kMaxBuffered;
-        p.max_datagram_frame_size = 65535;
+        p.max_datagram_frame_size = options_.max_datagram_frame;
         p.max_idle_timeout = 60 * NGTCP2_SECONDS;
         p.active_connection_id_limit = 4;
         ngtcp2_cid dcid{}, scid{};

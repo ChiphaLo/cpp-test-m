@@ -23,6 +23,9 @@ struct QuicOptions {
     std::string pin;
     bool disable_sni = false;
     std::shared_ptr<const QuicPorts> hopping;
+    // Advertised max_datagram_frame_size. Hysteria v1 servers (quic-go
+    // 0.34) fragment UDP replies only past this, not past the packet size.
+    std::uint64_t max_datagram_frame = 65535;
     std::function<std::string(std::string_view)> encode_packet, decode_packet;
 };
 

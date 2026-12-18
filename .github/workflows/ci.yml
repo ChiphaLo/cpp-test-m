@@ -24,6 +24,8 @@ jobs:
         run: scripts/build_mihomo.sh "$RUNNER_TEMP/mihomo"
       - name: Build the SSH interop server
         run: scripts/build_test_sshd.sh "$RUNNER_TEMP/sshd"
+      - name: Build the Hysteria v1 interop server
+        run: scripts/build_hysteria1.sh "$RUNNER_TEMP/hysteria1"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -36,4 +38,5 @@ jobs:
         env:
           MIAOSPEED_TEST_MIHOMO: ${{ runner.temp }}/mihomo
           MIAOSPEED_TEST_SSHD: ${{ runner.temp }}/sshd
+          MIAOSPEED_TEST_HYSTERIA1: ${{ runner.temp }}/hysteria1
         run: ctest --test-dir build --output-on-failure -L interop -j4
