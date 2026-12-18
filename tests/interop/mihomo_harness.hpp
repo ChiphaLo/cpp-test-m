@@ -3,6 +3,7 @@
 // mihomo binary (upstream miaospeed's fork, AirportR/mihomo, or MetaCubeX).
 #pragma once
 
+#include <memory>
 #include <gtest/gtest.h>
 #include <signal.h>
 #include <spawn.h>
@@ -356,8 +357,15 @@ struct Case {
 
 inline void run_case(const Case& c) {
     if (!mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
-    const std::string port = std::to_string(free_port());
-    MihomoServer srv({replace_all(c.listener, "{PORT}", port)});
+    // free_port() can race with other test processes: retry on "listen err".
+    std::string port;
+    std::unique_ptr<MihomoServer> server;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        port = std::to_string(free_port());
+        server = std::make_unique<MihomoServer>(std::vector<std::string>{replace_all(c.listener, "{PORT}", port)});
+        if (server->ready()) break;
+    }
+    MihomoServer& srv = *server;
     ASSERT_TRUE(srv.ready()) << srv.log_text();
     std::string err;
     YAML::Node node = YAML::Load(replace_all(c.proxy, "{PORT}", port));

@@ -7,4 +7,4 @@
 set -euo pipefail
 OUT=$(realpath -m "$1")
 cd "$(dirname "$0")/../tests/interop/sshd"
-go build -trimpath -o "$OUT" .
+go build -trimpath -buildvcs=false -o "$OUT" .

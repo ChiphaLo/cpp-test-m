@@ -268,10 +268,14 @@ public:
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
         std::string out;
         if (!header_.empty()) {
+            // One chunk for the header and the start of the payload, so the
+            // server has payload buffered when it parses the header.
+            header_.append(static_cast<const char*>(buf), n);
             c_->encode(out, header_);
             header_.clear();
+        } else if (n) {
+            c_->encode(out, std::string_view(static_cast<const char*>(buf), n));
         }
-        if (n) c_->encode(out, std::string_view(static_cast<const char*>(buf), n));
         if (!out.empty()) c_->inner().write_all(out, dl);
     }
 
