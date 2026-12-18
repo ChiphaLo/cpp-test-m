@@ -10,7 +10,6 @@ namespace ms::proxy {
     }
 
 MS_PENDING(make_shadowsocksr, "ShadowsocksR")
-MS_PENDING(make_snell, "Snell")
 MS_PENDING(make_anytls, "AnyTLS")
 MS_PENDING(make_ssh, "SSH")
 MS_PENDING(make_hysteria, "Hysteria")
