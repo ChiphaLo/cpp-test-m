@@ -201,7 +201,7 @@ public:
         id_ = user_id(uuid);
         network_ = lower(o.str("network"));
         if (!known_network(network_)) fail("unsupported network: " + network_);
-        if (o.sub("ech-opts").boolean("enable") || o.has("shadow-tls-opts") ||
+        if (o.has("shadow-tls-opts") ||
             o.has("restls-opts") || o.has("jls-opts") || o.has("tlsmirror-opts"))
             fail("unsupported TLS mode");
         tls_ = parse_tls(o, o.str("server"));

@@ -30,6 +30,15 @@ std::string dns_build_query(const std::string& domain, std::uint16_t qtype, std:
 // Sets `truncated` when the TC bit is set.
 bool dns_parse_answers(const std::string& msg, std::uint16_t qtype, std::vector<std::string>& out, bool* truncated = nullptr);
 
+// Reads the ECHConfigList (SvcParam "ech") of the HTTPS records (RFC 9460)
+// in a response: from the ServiceMode record with the lowest priority that
+// has one. Returns false on malformed messages; `out` stays empty when no
+// record carries a config.
+bool dns_parse_https_ech(const std::string& msg, std::string& out);
+// Queries the system resolver for the HTTPS record of `domain` and returns
+// its ECHConfigList, or an empty string when there is none.
+std::string dns_lookup_ech(const std::string& domain);
+
 std::vector<std::string> dns_lookup_plain(const std::string& domain, const std::string& server);
 std::vector<std::string> dns_lookup_doh(const std::string& domain, const std::string& endpoint);
 

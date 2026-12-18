@@ -2,11 +2,15 @@
 
 #include <openssl/crypto.h>
 
+#include <chrono>
 #include <ctime>
+#include <map>
+#include <mutex>
 #include <fstream>
 #include <sstream>
 #include <string_view>
 
+#include "net/dns.hpp"
 #include "net/tls.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
@@ -73,10 +77,14 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
     const Opts e = o.sub("ech-opts");
     if (e.valid() && e.boolean("enable")) {
         c.ech.enabled = true;
-        c.ech.config_list = base64_decode_any(e.str("config"));
-        // ECH is not implemented by this TLS client. Reject it during
-        // configuration rather than silently sending the public SNI.
-        fail("ECH is not supported in this build");
+        const std::string cfg = e.str("config");
+        if (!cfg.empty()) {
+            c.ech.config_list = base64_decode_any(cfg);
+            if (c.ech.config_list.empty()) fail("ECH: config is not valid base64");
+            // Rejects a malformed list now rather than at every dial.
+            if (!pick_ech_config(c.ech.config_list)) fail("ECH: the ECHConfigList contains no supported config");
+        }
+        c.ech.query_server_name = e.str("query-server-name");
     }
     if (o.valid() && o.node()["reality-opts"].IsDefined()) {
         c.reality = parse_reality(o.sub("reality-opts"));
@@ -88,6 +96,8 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
     } else {
         c.certificate = load_pem_option(o.str("certificate"));
         c.private_key = load_pem_option(o.str("private-key"));
+        if (c.ech.enabled && (!c.certificate.empty() || !c.private_key.empty()))
+            fail("ECH: client certificates are unsupported");
     }
     return c;
 }
@@ -129,11 +139,45 @@ StreamPtr reality_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     return minitls_client(std::move(s), m, dl);
 }
 
+// The ECHConfigList from the HTTPS DNS record, cached for a minute.
+std::string resolve_ech(const std::string& name) {
+    struct Entry {
+        std::string list;
+        std::chrono::steady_clock::time_point at;
+    };
+    static std::mutex mu;
+    static std::map<std::string, Entry> cache;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lk(mu);
+        auto it = cache.find(name);
+        if (it != cache.end() && now - it->second.at < std::chrono::minutes(1)) return it->second.list;
+    }
+    std::string list = net::dns_lookup_ech(name);
+    if (list.empty()) fail("ECH: no ECH config in the HTTPS record of " + name);
+    std::lock_guard lk(mu);
+    cache[name] = Entry{list, now};
+    return list;
+}
+
+// ECH runs over minitls; OpenSSL 3.5 has no ECH client.
+StreamPtr ech_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
+    MiniTlsOptions m;
+    m.sni = cfg.sni;
+    m.alpn = cfg.alpn;
+    m.verify = !cfg.skip_verify;
+    m.pin_sha256 = cfg.fingerprint;
+    m.ech_config_list = cfg.ech.config_list;
+    if (m.ech_config_list.empty())
+        m.ech_config_list = resolve_ech(cfg.ech.query_server_name.empty() ? cfg.sni : cfg.ech.query_server_name);
+    return minitls_client(std::move(s), m, dl);
+}
+
 }  // namespace
 
 StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     if (cfg.reality.enabled) return reality_handshake(std::move(s), cfg, dl);
-    if (cfg.ech.enabled) fail("ECH is not supported in this build");
+    if (cfg.ech.enabled) return ech_handshake(std::move(s), cfg, dl);
     net::TlsOptions o;
     o.sni = cfg.sni;
     o.verify = !cfg.skip_verify;

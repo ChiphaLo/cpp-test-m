@@ -8,9 +8,14 @@
 // and ChaCha20-Poly1305; certificate chain and CertificateVerify checks
 // through OpenSSL; KeyUpdate. Not supported: HelloRetryRequest, PSK, 0-RTT,
 // client certificates.
+//
+// It also sends an Encrypted Client Hello (RFC 9849) when given an
+// ECHConfigList, which OpenSSL 3.5 cannot do.
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,7 +39,22 @@ struct MiniTlsOptions {
     std::function<void(const std::vector<std::string>& chain)> verify_chain;
     // Mimic a browser's ClientHello layout (GREASE, extension order).
     bool browser_like = true;
+    // A raw ECHConfigList. When set, `sni` goes in the encrypted inner
+    // hello and the handshake fails unless the server accepts it.
+    std::string ech_config_list;
 };
+
+// The ECHConfig the client uses from a list: the first version 0xfe0d
+// config with an X25519 KEM, a supported HPKE suite and no mandatory
+// extensions. Throws on a malformed list; empty when nothing fits.
+struct EchConfigChoice {
+    std::string config;  // the whole ECHConfig, version and length included
+    std::uint8_t config_id = 0;
+    std::uint16_t kdf = 0, aead = 0;
+    std::string public_key, public_name;
+    std::uint8_t max_name_length = 0;
+};
+std::optional<EchConfigChoice> pick_ech_config(const std::string& list);
 
 class MiniTlsConn : public net::TlsConn {
 public:

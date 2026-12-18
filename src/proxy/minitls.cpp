@@ -14,6 +14,7 @@
 
 #include "proxy/base.hpp"
 #include "proxy/crypto.hpp"
+#include "proxy/hpke.hpp"
 #include "resources/embedded.hpp"
 
 namespace ms::proxy {
@@ -200,32 +201,30 @@ public:
 
 private:
     // ---------------------------------------------------------- handshake
-    void send_client_hello(Deadline dl) {
-        const Bytes random = crypto::random_bytes(32);
-        kp_ = crypto::x25519_generate();
-        const unsigned gidx = static_cast<unsigned char>(crypto::random_bytes(1)[0]) % 16;
-        const unsigned grease = 0x0a0a + 0x1010 * gidx;
-        const unsigned grease2 = 0x0a0a + 0x1010 * ((gidx + 1) % 16);
+    // A ClientHello structure (no handshake header) with the given random,
+    // server name, legacy session ID and extra extensions. An inner ECH
+    // hello offers TLS 1.3 only, as servers require.
+    Bytes build_hello(const Bytes& random, const std::string& sni, const Bytes& sid, const std::vector<Bytes>& extra,
+                      bool pad, bool tls13_only = false) const {
         const bool b = opt_.browser_like;
-
         Bytes suites;
-        if (b) u16put(suites, grease);
+        if (b) u16put(suites, grease_);
         for (unsigned s : {0x1301u, 0x1302u, 0x1303u, 0xc02bu, 0xc02fu, 0xc02cu, 0xc030u, 0xcca9u, 0xcca8u, 0xc013u,
                            0xc014u, 0x009cu, 0x009du, 0x002fu, 0x0035u})
             u16put(suites, s);
 
         std::vector<Bytes> exts;
-        if (!opt_.sni.empty() && !is_ip(opt_.sni)) {
+        if (!sni.empty() && !is_ip(sni)) {
             Bytes sn;
             u8put(sn, 0);
-            sn += vec16(opt_.sni);
+            sn += vec16(sni);
             exts.push_back(ext(0x0000, vec16(sn)));
         }
         exts.push_back(ext(0x0017, {}));                  // extended_master_secret
         exts.push_back(ext(0xff01, Bytes(1, '\0')));      // renegotiation_info
         {
             Bytes g;
-            if (b) u16put(g, grease);
+            if (b) u16put(g, grease_);
             for (unsigned v : {0x001du, 0x0017u, 0x0018u}) u16put(g, v);
             exts.push_back(ext(0x000a, vec16(g)));         // supported_groups
         }
@@ -256,7 +255,7 @@ private:
         {
             Bytes ks;
             if (b) {
-                u16put(ks, grease);
+                u16put(ks, grease_);
                 ks += vec16(Bytes(1, '\0'));
             }
             u16put(ks, 0x001d);
@@ -266,48 +265,113 @@ private:
         exts.push_back(ext(0x002d, vec8(Bytes(1, '\x01'))));  // psk_key_exchange_modes: psk_dhe_ke
         {
             Bytes sv;
-            if (b) u16put(sv, grease);
+            if (b) u16put(sv, grease_);
             u16put(sv, 0x0304);
-            u16put(sv, 0x0303);
+            if (!tls13_only) u16put(sv, 0x0303);
             exts.push_back(ext(0x002b, vec8(sv)));         // supported_versions
         }
+        for (const auto& e : extra) exts.push_back(e);
         Bytes all;
-        if (b) all += ext(grease, {});
+        if (b) all += ext(grease_, {});
         for (auto& e : exts) all += e;
-        if (b) all += ext(grease2, Bytes(1, '\0'));
+        if (b) all += ext(grease2_, Bytes(1, '\0'));
 
         Bytes body;
         u16put(body, 0x0303);
         body += random;
-        const std::size_t sid_off = 4 + body.size() + 1;  // offset of session ID in the handshake message
-        body += vec8(Bytes(32, '\0'));
+        body += vec8(sid);
         body += vec16(suites);
         body += vec8(Bytes(1, '\0'));  // null compression
         // Padding (RFC 7685) to make the hello at least 512 bytes, like browsers.
         std::size_t hello_len = 4 + body.size() + 2 + all.size();
         if (hello_len > 16384) fail("tls: ClientHello too large for one record");
-        if (b && hello_len < 512) {
-            std::size_t pad = 512 - hello_len;
-            pad = pad >= 4 ? pad - 4 : 0;
-            all += ext(0x0015, Bytes(pad, '\0'));
+        if (b && pad && hello_len < 512) {
+            std::size_t p = 512 - hello_len;
+            p = p >= 4 ? p - 4 : 0;
+            all += ext(0x0015, Bytes(p, '\0'));
         }
         body += vec16(all);
+        return body;
+    }
+
+    static Bytes handshake_message(unsigned type, const Bytes& body) {
+        Bytes msg;
+        u8put(msg, type);
+        u24put(msg, body.size());
+        return msg + body;
+    }
+
+    void send_client_hello(Deadline dl) {
+        const Bytes random = crypto::random_bytes(32);
+        kp_ = crypto::x25519_generate();
+        const unsigned gidx = static_cast<unsigned char>(crypto::random_bytes(1)[0]) % 16;
+        grease_ = 0x0a0a + 0x1010 * gidx;
+        grease2_ = 0x0a0a + 0x1010 * ((gidx + 1) % 16);
 
         Bytes msg;
-        u8put(msg, 1);
-        u24put(msg, body.size());
-        msg += body;
+        if (!opt_.ech_config_list.empty()) {
+            msg = ech_client_hello(random);
+        } else {
+            msg = handshake_message(1, build_hello(random, opt_.sni, Bytes(32, '\0'), {}, true));
+            const std::size_t sid_off = 4 + 2 + 32 + 1;  // offset of session ID in the handshake message
+            session_id_ = opt_.session_id ? opt_.session_id(msg, random, kp_.priv, kp_.pub) : crypto::random_bytes(32);
+            if (session_id_.size() != 32) fail("tls: session id must be 32 bytes");
+            std::memcpy(msg.data() + sid_off, session_id_.data(), 32);
+            transcript_ += msg;
+        }
 
-        session_id_ = opt_.session_id ? opt_.session_id(msg, random, kp_.priv, kp_.pub) : crypto::random_bytes(32);
-        if (session_id_.size() != 32) fail("tls: session id must be 32 bytes");
-        std::memcpy(msg.data() + sid_off, session_id_.data(), 32);
-
-        transcript_ += msg;
         Bytes rec;
         u8put(rec, kHandshake);
         u16put(rec, 0x0301);
         rec += vec16(msg);
         inner_->write_all(rec, dl);
+    }
+
+    // Builds ClientHelloInner (kept for the transcript) and returns the
+    // ClientHelloOuter that carries it encrypted (RFC 9849 section 6.1).
+    Bytes ech_client_hello(const Bytes& outer_random) {
+        if (opt_.session_id) fail("tls: ECH cannot be combined with a custom session ID");
+        const auto choice = pick_ech_config(opt_.ech_config_list);
+        if (!choice) fail("ECH: the ECHConfigList contains no supported config");
+        session_id_ = crypto::random_bytes(32);
+        inner_random_ = crypto::random_bytes(32);
+
+        const std::vector<Bytes> inner_ext{ext(0xfe0d, Bytes(1, '\x01'))};  // ech: inner
+        const Bytes inner = build_hello(inner_random_, opt_.sni, session_id_, inner_ext, false, true);
+        inner_hello_ = handshake_message(1, inner);
+
+        // EncodedClientHelloInner: no legacy session ID, then zero padding.
+        Bytes encoded = inner.substr(0, 34) + Bytes(1, '\0') + inner.substr(34 + 1 + 32);
+        std::size_t pad = 0;
+        if (!opt_.sni.empty() && !is_ip(opt_.sni))
+            pad = choice->max_name_length > opt_.sni.size() ? choice->max_name_length - opt_.sni.size() : 0;
+        else
+            pad = choice->max_name_length + 9u;
+        pad += 31 - ((encoded.size() + pad - 1) % 32);
+        encoded += Bytes(pad, '\0');
+
+        Bytes info("tls ech");
+        info.push_back('\0');
+        info += choice->config;
+        Bytes enc;
+        auto ctx = hpke::setup_base_sender(choice->kdf, choice->aead, choice->public_key, info, enc);
+
+        Bytes outer_ext;
+        u8put(outer_ext, 0);  // outer
+        u16put(outer_ext, choice->kdf);
+        u16put(outer_ext, choice->aead);
+        u8put(outer_ext, choice->config_id);
+        outer_ext += vec16(enc);
+        outer_ext += vec16(Bytes(encoded.size() + 16, '\0'));
+        Bytes outer = build_hello(outer_random, choice->public_name, session_id_, {ext(0xfe0d, outer_ext)}, true);
+        const auto at = outer.find(enc);
+        if (at == Bytes::npos) fail("tls: ECH encoding error");
+        const std::size_t payload_off = at + enc.size() + 2;
+        // The AAD is the outer hello with the payload zeroed.
+        const Bytes payload = ctx.seal(outer, encoded);
+        if (payload_off + payload.size() > outer.size()) fail("tls: ECH encoding error");
+        std::memcpy(outer.data() + payload_off, payload.data(), payload.size());
+        return handshake_message(1, outer);
     }
 
     static bool is_ip(const std::string& s) {
@@ -374,6 +438,19 @@ private:
         for (const auto& s : kSuites)
             if (s.id == suite) suite_ = &s;
         if (!suite_ || server_pub.size() != 32) fail("tls: unsupported cipher suite or key share");
+        if (!inner_hello_.empty()) {
+            // The server signals acceptance in the last 8 bytes of its
+            // random; the handshake then continues from ClientHelloInner.
+            Bytes conf = msg;
+            std::memset(conf.data() + 4 + 2 + 24, 0, 8);
+            const char* md = suite_->md;
+            const Bytes prk = crypto::hkdf_extract(md, {}, inner_random_);
+            const Bytes expect =
+                hkdf_label(md, prk, "ech accept confirmation", hash_of(md, inner_hello_ + conf), 8);
+            if (CRYPTO_memcmp(expect.data(), server_random_.data() + 24, 8) != 0)
+                fail("ECH: the server rejected the encrypted ClientHello");
+            transcript_ = inner_hello_;
+        }
         transcript_ += msg;
 
         const Bytes shared = crypto::x25519_shared(kp_.priv, server_pub);
@@ -639,6 +716,8 @@ private:
     net::StreamPtr inner_;
     MiniTlsOptions opt_;
     Bytes session_id_, server_random_;
+    Bytes inner_random_, inner_hello_;  // ECH
+    unsigned grease_ = 0, grease2_ = 0;
     crypto::KeyPair kp_;
     Bytes transcript_, hs_buf_, raw_;
     const Suite* suite_ = nullptr;
@@ -659,6 +738,52 @@ net::StreamPtr minitls_client(net::StreamPtr inner, const MiniTlsOptions& opt, n
     auto c = std::make_unique<Conn>(std::move(inner), opt);
     c->handshake(dl);
     return c;
+}
+
+std::optional<EchConfigChoice> pick_ech_config(const std::string& list) {
+    Reader top(list);
+    Reader configs(top.bytes(top.u16()));
+    if (!top.empty()) fail("ECH: malformed ECHConfigList");
+    std::optional<EchConfigChoice> pick;
+    while (!configs.empty()) {
+        const unsigned version = configs.u16();
+        const std::string_view contents = configs.bytes(configs.u16());
+        if (version != 0xfe0d || pick) continue;
+        Reader c(contents);
+        EchConfigChoice ch;
+        ch.config_id = static_cast<std::uint8_t>(c.u8());
+        const unsigned kem = c.u16();
+        ch.public_key = std::string(c.bytes(c.u16()));
+        Reader suites(c.bytes(c.u16()));
+        bool have_suite = false;
+        while (!suites.empty()) {
+            const unsigned kdf = suites.u16(), aead = suites.u16();
+            if (!have_suite && hpke::kdf_supported(static_cast<std::uint16_t>(kdf)) &&
+                hpke::aead_supported(static_cast<std::uint16_t>(aead))) {
+                ch.kdf = static_cast<std::uint16_t>(kdf);
+                ch.aead = static_cast<std::uint16_t>(aead);
+                have_suite = true;
+            }
+        }
+        ch.max_name_length = static_cast<std::uint8_t>(c.u8());
+        ch.public_name = std::string(c.bytes(c.u8()));
+        Reader exts(c.bytes(c.u16()));
+        bool mandatory = false;
+        while (!exts.empty()) {
+            if (exts.u16() & 0x8000) mandatory = true;
+            exts.bytes(exts.u16());
+        }
+        if (!c.empty()) fail("ECH: malformed ECHConfig");
+        if (kem != hpke::kKemX25519 || ch.public_key.size() != 32 || !have_suite || mandatory ||
+            ch.public_name.empty())
+            continue;
+        Bytes whole;
+        u16put(whole, version);
+        whole += vec16(Bytes(contents));
+        ch.config = std::move(whole);
+        pick = std::move(ch);
+    }
+    return pick;
 }
 
 bool cert_ed25519_parts(const std::string& der, std::string& pub, std::string& sig) {

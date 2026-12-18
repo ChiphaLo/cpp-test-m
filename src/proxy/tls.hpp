@@ -18,7 +18,8 @@ struct RealityConfig {
 
 struct EchConfig {
     bool enabled = false;
-    std::string config_list;  // raw ECHConfigList (decoded from base64)
+    std::string config_list;        // raw ECHConfigList (decoded from base64)
+    std::string query_server_name;  // HTTPS record to read when config_list is empty
 };
 
 struct TlsConfig {

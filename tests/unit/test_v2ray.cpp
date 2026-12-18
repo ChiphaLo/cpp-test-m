@@ -58,7 +58,7 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
                          "vmess, uuid: user, authenticated-length: true", "vmess, uuid: user, global-padding: true",
                          "vless, uuid: user, flow: xtls-rprx-vision", "vless, uuid: user, encryption: invalid",
                          "vless, uuid: user, packet-encoding: packetaddr", "vless, uuid: user, network: invalid",
-                         "vless, uuid: user, tls: true, ech-opts: {enable: true}",
+                         "vless, uuid: user, tls: true, ech-opts: {enable: true, config: '!!!'}",
                          "vless, uuid: user, tls: true, reality-opts: {public-key: abc}"}) {
         SCOPED_TRACE(options);
         err.clear();

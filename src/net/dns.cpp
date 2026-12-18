@@ -2,6 +2,8 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <resolv.h>
 #include <openssl/rand.h>
 #include <yaml-cpp/yaml.h>
 
@@ -341,6 +343,60 @@ bool dns_parse_answers(const std::string& msg, std::uint16_t qtype, std::vector<
         off += len;
     }
     return true;
+}
+
+bool dns_parse_https_ech(const std::string& msg, std::string& out) {
+    out.clear();
+    if (msg.size() < 12) return false;
+    const std::uint16_t qd = rd16(msg, 4), an = rd16(msg, 6);
+    std::size_t off = 12;
+    for (std::uint16_t i = 0; i < qd; ++i) {
+        if (!skip_name(msg, off) || off + 4 > msg.size()) return false;
+        off += 4;
+    }
+    unsigned best = 0x10000;
+    for (std::uint16_t i = 0; i < an; ++i) {
+        if (!skip_name(msg, off) || off + 10 > msg.size()) return false;
+        const std::uint16_t type = rd16(msg, off), cls = rd16(msg, off + 2), len = rd16(msg, off + 8);
+        off += 10;
+        if (off + len > msg.size()) return false;
+        const std::size_t end = off + len;
+        if (cls == 1 && type == 65 && len >= 3) {
+            std::size_t p = off;
+            const std::uint16_t priority = rd16(msg, p);
+            p += 2;
+            // TargetName is never compressed in RDATA.
+            for (int guard = 0;; ++guard) {
+                if (p >= end || guard > 127) return false;
+                const unsigned l = static_cast<unsigned char>(msg[p]);
+                if (l & 0xC0) return false;
+                p += 1 + l;
+                if (l == 0) break;
+            }
+            while (priority != 0 && p < end) {
+                if (p + 4 > end) return false;
+                const std::uint16_t key = rd16(msg, p), vlen = rd16(msg, p + 2);
+                p += 4;
+                if (p + vlen > end) return false;
+                if (key == 5 && priority < best) {
+                    best = priority;
+                    out = msg.substr(p, vlen);
+                }
+                p += vlen;
+            }
+        }
+        off = end;
+    }
+    return true;
+}
+
+std::string dns_lookup_ech(const std::string& domain) {
+    unsigned char buf[8192];
+    const int n = res_query(domain.c_str(), 1, 65, buf, sizeof buf);
+    if (n <= 0) return {};
+    std::string out;
+    if (!dns_parse_https_ech(std::string(reinterpret_cast<char*>(buf), static_cast<std::size_t>(n)), out)) return {};
+    return out;
 }
 
 std::vector<std::string> dns_lookup_plain(const std::string& domain, const std::string& server) {
