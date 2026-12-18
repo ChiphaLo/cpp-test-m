@@ -286,7 +286,11 @@ private:
 // Pushes `size` bytes through a TCP connection to an echo server and checks
 // they come back unchanged (writes and reads interleave, so flow control
 // in the protocol is exercised).
-inline void check_tcp_echo(ms::proxy::Outbound& ob, std::uint16_t echo_port, std::size_t size = 200000) {
+// With `ping_first`, the first 64 bytes make a full round trip before the
+// bulk transfer starts (for clients that are not safe to write into while
+// their handshake is still in flight).
+inline void check_tcp_echo(ms::proxy::Outbound& ob, std::uint16_t echo_port, std::size_t size = 200000,
+                           bool ping_first = false) {
     auto dl = ms::net::after_ms(15000);
     auto s = ob.dial("127.0.0.1", echo_port, dl);
     std::string data(size, '\0');
@@ -295,6 +299,15 @@ inline void check_tcp_echo(ms::proxy::Outbound& ob, std::uint16_t echo_port, std
     back.reserve(size);
     std::string buf(65536, '\0');
     std::size_t sent = 0;
+    if (ping_first && size > 64) {
+        s->write_all(data.data(), 64, dl);
+        sent = 64;
+        while (back.size() < 64) {
+            std::size_t n = s->read_some(buf.data(), buf.size(), dl);
+            ASSERT_GT(n, 0u) << "connection closed during ping";
+            back.append(buf, 0, n);
+        }
+    }
     while (back.size() < size) {
         if (sent < size) {
             std::size_t k = std::min<std::size_t>(size - sent, 9000);

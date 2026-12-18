@@ -9,7 +9,6 @@ namespace ms::proxy {
         return nullptr;                                          \
     }
 
-MS_PENDING(make_shadowsocksr, "ShadowsocksR")
 MS_PENDING(make_ssh, "SSH")
 MS_PENDING(make_hysteria, "Hysteria")
 #ifndef MIAOSPEED_HAVE_QUIC
