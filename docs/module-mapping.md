@@ -58,6 +58,7 @@
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
+| mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
 | mihomo `adapter/outbound/singmux.go`，metacubex/sing-mux | `src/proxy/singmux.{hpp,cpp}` | 包装任意出站；smux v1、yamux 与 h2mux（nghttp2）会话，填充、UDP 与 Brutal 带宽交换；不做会话池 |
 
 ## 测试宏与结果项
@@ -98,4 +99,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 当前仍未实现 OpenVPN、ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 支持 HTTP/2 stream-one、stream-up 与 packet-up 选项子集 |
+| mihomo 中其余协议的原生实现 | 当前仍未实现 OpenVPN、ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 已完整实现（见上方 `transport/xhttp` 行，reuse-settings 不做连接池） |

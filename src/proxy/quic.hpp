@@ -41,6 +41,10 @@ public:
     virtual void write_uni(std::int64_t id, std::string_view data, bool fin, Deadline dl) = 0;
     // One complete, FIN-terminated server-initiated unidirectional stream.
     virtual std::string recv_uni(Deadline dl) = 0;
+    // FIN on a stream from open_bidi, after everything written so far.
+    virtual void finish_stream(net::Stream&, Deadline) { fail("quic: cannot finish this stream"); }
+    // Cancels both directions of a stream from open_bidi (best effort).
+    virtual void abort_stream(net::Stream&, std::uint64_t) noexcept {}
     virtual void send_datagram(std::string_view data, Deadline dl) = 0;
     virtual std::string recv_datagram(Deadline dl) = 0;
     virtual std::size_t max_datagram_size() const = 0;

@@ -11,6 +11,7 @@
 #include "net/url.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
+#include "proxy/xhttp.hpp"
 
 namespace ms::proxy {
 
@@ -550,79 +551,6 @@ private:
     std::uint64_t remain_ = 0;
 };
 
-class SplitH2Stream final : public net::Stream {
-public:
-    SplitH2Stream(std::unique_ptr<H2Pipe> upload, std::unique_ptr<H2Pipe> download)
-        : upload_(std::move(upload)), download_(std::move(download)) {}
-    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
-        return download_->read_some(buf, n, dl);
-    }
-    void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        std::lock_guard lock(write_mu_);
-        if (closed_) throw NetError(NetError::Kind::Closed, "xhttp stream-up: stream closed");
-        upload_->write_all(buf, n, dl);
-    }
-    void close() override {
-        std::lock_guard lock(write_mu_);
-        if (closed_) return;
-        closed_ = true;
-        if (upload_) {
-            try { upload_->finish_body(net::after_ms(200)); } catch (...) {}
-            upload_->close();
-        }
-        if (download_) download_->close();
-    }
-    std::string remote_address() const override { return download_->remote_address(); }
-private:
-    std::unique_ptr<H2Pipe> upload_, download_;
-    std::mutex write_mu_;
-    bool closed_ = false;
-};
-
-class PacketUpH2Stream final : public net::Stream {
-public:
-    using UploadMaker = std::function<std::unique_ptr<H2Pipe>(std::uint64_t, Deadline)>;
-    PacketUpH2Stream(std::unique_ptr<H2Pipe> download, UploadMaker make_upload, std::size_t min_chunk,
-                     std::size_t max_chunk)
-        : download_(std::move(download)), make_upload_(std::move(make_upload)),
-          min_chunk_(min_chunk), max_chunk_(max_chunk) {}
-    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
-        return download_->read_some(buf, n, dl);
-    }
-    void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        std::lock_guard lock(write_mu_);
-        if (closed_) throw NetError(NetError::Kind::Closed, "xhttp packet-up: stream closed");
-        const auto* data = static_cast<const char*>(buf);
-        while (n) {
-            const auto span = static_cast<std::uint64_t>(max_chunk_ - min_chunk_ + 1);
-            const auto limit = min_chunk_ + crypto::random_u64() % span;
-            const auto take = std::min(n, limit);
-            auto post = make_upload_(seq_++, dl);
-            post->write_all(data, take, dl);
-            post->finish_body(dl);
-            char discard[1024];
-            while (post->read_some(discard, sizeof discard, dl) != 0) {}
-            post->close();
-            data += take;
-            n -= take;
-        }
-    }
-    void close() override {
-        std::lock_guard lock(write_mu_);
-        if (closed_) return;
-        closed_ = true;
-        if (download_) download_->close();
-    }
-    std::string remote_address() const override { return download_->remote_address(); }
-private:
-    std::unique_ptr<H2Pipe> download_;
-    UploadMaker make_upload_;
-    std::size_t min_chunk_, max_chunk_;
-    std::uint64_t seq_ = 0;
-    bool closed_ = false;
-    std::mutex write_mu_;
-};
-
 }  // namespace
 
 // ------------------------------------------------------------------ public
@@ -726,118 +654,6 @@ StreamPtr h2_client(StreamPtr tls, const H2Options& opt, Deadline dl) {
     return std::make_unique<H2Pipe>(std::move(tls), h, dl);
 }
 
-StreamPtr xhttp_stream_up(StreamPtr upload_tls, StreamPtr download_tls, const Opts& x,
-                          const TlsConfig& tls, const std::string& server, Deadline dl) {
-    const std::string host = x.str("host", tls.sni.empty() ? server : tls.sni);
-    std::string path = x.str("path", "/");
-    if (path.empty()) path = "/";
-    if (path.front() != '/') path.insert(path.begin(), '/');
-    if (path.back() != '/') path.push_back('/');
-    const std::string session = crypto::hex(crypto::random_bytes(16));
-    const std::string request_path = path + session;
-    const std::string raw_url = "https://" + host + request_path;
-
-    std::string padding_range = x.str("x-padding-bytes", "100-1000");
-    std::int64_t min_padding = 0, max_padding = 0;
-    try {
-        const auto dash = padding_range.find('-');
-        if (dash == std::string::npos) min_padding = max_padding = std::stoll(padding_range);
-        else {
-            min_padding = std::stoll(padding_range.substr(0, dash));
-            max_padding = std::stoll(padding_range.substr(dash + 1));
-        }
-    } catch (...) { fail("xhttp stream-up: invalid x-padding-bytes"); }
-    if (min_padding < 0 || max_padding < min_padding || max_padding > 16384)
-        fail("xhttp stream-up: invalid x-padding-bytes range");
-    const auto pad_span = static_cast<std::uint64_t>(max_padding - min_padding + 1);
-    const auto pad_size = static_cast<std::size_t>(min_padding + crypto::random_u64() % pad_span);
-    std::vector<std::pair<std::string, std::string>> base = {
-        {":scheme", "https"}, {":authority", host},
-    };
-    for (const auto& [key, value] : x.map("headers")) {
-        const std::string name = lower(key);
-        if (name == "host" || name == "referer") continue;
-        if (name.empty() || name.front() == ':') fail("xhttp stream-up: invalid header name");
-        base.emplace_back(name, value);
-    }
-    base.emplace_back("referer", raw_url + "?x_padding=" + std::string(pad_size, 'X'));
-    if (!x.boolean("no-grpc-header")) base.emplace_back("content-type", "application/grpc");
-
-    auto upload_headers = base;
-    upload_headers.insert(upload_headers.begin(), {":method", x.str("uplink-http-method", "POST")});
-    upload_headers.insert(upload_headers.begin() + 1, {":path", request_path});
-    auto download_headers = base;
-    download_headers.insert(download_headers.begin(), {":method", "GET"});
-    download_headers.insert(download_headers.begin() + 1, {":path", request_path});
-
-    // Open the GET first so a compatible server creates the split-stream session
-    // before it receives the uplink POST. Each H2Pipe owns an independent TLS/H2 connection.
-    auto download = std::make_unique<H2Pipe>(std::move(download_tls), download_headers, dl, false);
-    auto upload = std::make_unique<H2Pipe>(std::move(upload_tls), upload_headers, dl, true);
-    return std::make_unique<SplitH2Stream>(std::move(upload), std::move(download));
-}
-
-StreamPtr xhttp_packet_up(StreamPtr download_tls, const std::function<StreamPtr(Deadline)>& dial_tls,
-                          const Opts& x, const TlsConfig& tls, const std::string& server, Deadline dl) {
-    const std::string host = x.str("host", tls.sni.empty() ? server : tls.sni);
-    std::string base_path = x.str("path", "/");
-    if (base_path.empty()) base_path = "/";
-    if (base_path.front() != '/') base_path.insert(base_path.begin(), '/');
-    if (base_path.back() != '/') base_path.push_back('/');
-    std::int64_t min_chunk = 0, max_chunk = 0;
-    try {
-        const std::string range = x.str("sc-max-each-post-bytes", "1000000");
-        const auto dash = range.find('-');
-        if (dash == std::string::npos) min_chunk = max_chunk = std::stoll(range);
-        else {
-            min_chunk = std::stoll(range.substr(0, dash));
-            max_chunk = std::stoll(range.substr(dash + 1));
-        }
-    } catch (...) { fail("xhttp packet-up: invalid sc-max-each-post-bytes"); }
-    if (min_chunk < 1 || max_chunk < min_chunk || max_chunk > 16 * 1024 * 1024)
-        fail("xhttp packet-up: invalid sc-max-each-post-bytes range");
-    const std::string session = crypto::hex(crypto::random_bytes(16));
-    const auto make_headers = [x, host](const std::string& method, const std::string& path) {
-        std::string padding_range = x.str("x-padding-bytes", "100-1000");
-        std::int64_t min_padding = 0, max_padding = 0;
-        try {
-            const auto dash = padding_range.find('-');
-            if (dash == std::string::npos) min_padding = max_padding = std::stoll(padding_range);
-            else {
-                min_padding = std::stoll(padding_range.substr(0, dash));
-                max_padding = std::stoll(padding_range.substr(dash + 1));
-            }
-        } catch (...) { fail("xhttp packet-up: invalid x-padding-bytes"); }
-        if (min_padding < 0 || max_padding < min_padding || max_padding > 16384)
-            fail("xhttp packet-up: invalid x-padding-bytes range");
-        const auto span = static_cast<std::uint64_t>(max_padding - min_padding + 1);
-        const auto pad_size = static_cast<std::size_t>(min_padding + crypto::random_u64() % span);
-        const std::string url = "https://" + host + path;
-        std::vector<std::pair<std::string, std::string>> headers = {
-            {":method", method}, {":scheme", "https"}, {":authority", host}, {":path", path},
-        };
-        for (const auto& [key, value] : x.map("headers")) {
-            const auto name = lower(key);
-            if (name == "host" || name == "referer") continue;
-            if (name.empty() || name.front() == ':') fail("xhttp packet-up: invalid header name");
-            headers.emplace_back(name, value);
-        }
-        headers.emplace_back("referer", url + "?x_padding=" + std::string(pad_size, 'X'));
-        if (!x.boolean("no-grpc-header")) headers.emplace_back("content-type", "application/grpc");
-        return headers;
-    };
-    auto download = std::make_unique<H2Pipe>(std::move(download_tls),
-                                              make_headers("GET", base_path + session), dl, false);
-    auto make_upload = [dial_tls, make_headers, base_path, session](std::uint64_t seq, Deadline deadline) {
-        auto tls_conn = dial_tls(deadline);
-        auto path = base_path + session + "/" + std::to_string(seq);
-        return std::make_unique<H2Pipe>(std::move(tls_conn), make_headers("POST", path), deadline, true);
-    };
-    return std::make_unique<PacketUpH2Stream>(std::move(download), std::move(make_upload),
-                                               static_cast<std::size_t>(min_chunk),
-                                               static_cast<std::size_t>(max_chunk));
-}
-
 StreamPtr h2_connect_client(StreamPtr tls, const std::string& target, const Headers& headers, Deadline dl) {
     std::vector<std::pair<std::string, std::string>> h = {{":method", "CONNECT"}, {":authority", target}};
     for (const auto& [name, value] : headers) {
@@ -902,103 +718,8 @@ StreamPtr apply_network(StreamPtr s, const Opts& o, const std::string& network, 
         w.v2ray_http_upgrade = true;
         return ws_client(std::move(s), std::move(w), dl);
     }
-    if (network == "xhttp") {
-        const Opts x = o.sub("xhttp-opts");
-        std::string mode = lower(x.str("mode", "auto"));
-        if (mode.empty() || mode == "auto") mode = tls.reality.enabled ? "stream-one" : "packet-up";
-        if (mode != "stream-one" && mode != "stream-up" && mode != "packet-up")
-            fail("xhttp: mode " + mode + " is not supported (supported modes: stream-one, stream-up, packet-up)");
-        if (!tls.enabled) fail("xhttp requires tls: true");
-        if (tls.enabled) {
-            auto* tls_conn = dynamic_cast<net::TlsConn*>(s.get());
-            if (!tls_conn || tls_conn->negotiated_alpn() != "h2")
-                fail("xhttp: TLS connection did not negotiate h2");
-        }
-        if (x.sub("download-settings").valid() || x.sub("reuse-settings").valid())
-            fail("xhttp: download-settings and reuse-settings are not supported");
-        if (x.str("session-placement", "path") != "path")
-            fail("xhttp: only session-placement path is supported");
-        if (x.str("session-table").size() || x.str("session-length").size())
-            fail("xhttp: custom session-table and session-length are not supported");
-        if (x.str("uplink-data-placement", "body") != "body" &&
-            x.str("uplink-data-placement") != "auto")
-            fail("xhttp: only body uplink-data-placement is supported");
-        if (mode == "packet-up" && x.str("seq-placement", "path") != "path")
-            fail("xhttp packet-up: only seq-placement path is supported");
-        if (x.boolean("x-padding-obfs-mode")) fail("xhttp: x-padding-obfs-mode is not supported");
-        const std::string padding_method = lower(x.str("x-padding-method", "repeat-x"));
-        if (!padding_method.empty() && padding_method != "repeat-x")
-            fail("xhttp: only repeat-x padding is supported");
-        if (mode == "stream-up") {
-            if (x.str("uplink-http-method", "POST") != "POST")
-                fail("xhttp stream-up: only POST uplink-http-method is supported");
-            StreamPtr download = dial_server(server, port, dl, o);
-            download = tls_handshake(std::move(download), tls, dl);
-            auto* download_tls = dynamic_cast<net::TlsConn*>(download.get());
-            if (!download_tls || download_tls->negotiated_alpn() != "h2")
-                fail("xhttp stream-up: download connection did not negotiate h2");
-            return xhttp_stream_up(std::move(s), std::move(download), x, tls, server, dl);
-        }
-        if (mode == "packet-up") {
-            if (lower(x.str("uplink-http-method", "POST")) != "post")
-                fail("xhttp packet-up: only POST uplink-http-method is supported");
-            const auto dial_tls = [o, server, port, tls](Deadline deadline) mutable {
-                StreamPtr conn = dial_server(server, port, deadline, o);
-                conn = tls_handshake(std::move(conn), tls, deadline);
-                auto* tls_conn = dynamic_cast<net::TlsConn*>(conn.get());
-                if (!tls_conn || tls_conn->negotiated_alpn() != "h2")
-                    fail("xhttp packet-up: upload connection did not negotiate h2");
-                return conn;
-            };
-            return xhttp_packet_up(std::move(s), dial_tls, x, tls, server, dl);
-        }
-
-        std::string host = x.str("host");
-        if (host.empty()) host = tls.sni.empty() ? server : tls.sni;
-        std::string path = x.str("path", "/");
-        if (path.empty()) path = "/";
-        if (path.front() != '/') path.insert(path.begin(), '/');
-        if (path.back() != '/') path.push_back('/');
-
-        // Match mihomo's ordinary XHTTP request camouflage: the default
-        // stream-one mode is one POST carrying a bidirectional HTTP/2 body.
-        // The Referer query carries XPadding, which the server validates.
-        std::string padding_range = x.str("x-padding-bytes", "100-1000");
-        std::int64_t padding_min = 0, padding_max = 0;
-        try {
-            const auto dash = padding_range.find('-');
-            if (dash == std::string::npos) {
-                padding_min = padding_max = std::stoll(padding_range);
-            } else {
-                padding_min = std::stoll(padding_range.substr(0, dash));
-                padding_max = std::stoll(padding_range.substr(dash + 1));
-            }
-        } catch (...) {
-            fail("xhttp: invalid x-padding-bytes");
-        }
-        if (padding_min < 0 || padding_max < padding_min || padding_max > 16384)
-            fail("xhttp: invalid x-padding-bytes range");
-        const std::uint64_t span = static_cast<std::uint64_t>(padding_max - padding_min + 1);
-        const std::size_t padding_len = static_cast<std::size_t>(padding_min + crypto::random_u64() % span);
-        const std::string padding(padding_len, 'X');
-        const std::string scheme = "https";
-        const std::string raw_url = scheme + "://" + host + path;
-        const std::string referer = raw_url + "?x_padding=" + padding;
-
-        std::vector<std::pair<std::string, std::string>> headers = {
-            {":method", x.str("uplink-http-method", "POST")},
-            {":scheme", scheme},
-            {":authority", host},
-            {":path", path},
-        };
-        for (const auto& [key, value] : x.map("headers")) {
-            if (lower(key) == "host" || lower(key) == "referer") continue;
-            headers.emplace_back(lower(key), value);
-        }
-        headers.emplace_back("referer", referer);
-        if (!x.boolean("no-grpc-header")) headers.emplace_back("content-type", "application/grpc");
-        return std::make_unique<H2Pipe>(std::move(s), headers, dl);
-    }
+    if (network == "xhttp")
+        fail("xhttp: the transport opens its own connections; use open_transport");
     if (network == "http") return http_obfs_client(std::move(s), parse_http_opts(o, server));
     if (network == "h2") {
         H2Options h;
@@ -1014,6 +735,7 @@ StreamPtr apply_network(StreamPtr s, const Opts& o, const std::string& network, 
 
 StreamPtr open_transport(const Opts& o, const std::string& server, std::uint16_t port, TlsConfig tls,
                          const std::string& network, Deadline dl, bool ws_host_is_sni) {
+    if (network == "xhttp") return xhttp::dial(xhttp::parse_plan(o, server, port, tls), dl);
     StreamPtr s = dial_server(server, port, dl, o);
     if (network == "ws" && tls.enabled && !ws_host_is_sni) {
         // ws: the SNI defaults to the Host header (mihomo vmess.go)
@@ -1023,7 +745,7 @@ StreamPtr open_transport(const Opts& o, const std::string& server, std::uint16_t
         }
         if (tls.alpn.empty()) tls.alpn = {"http/1.1"};
     }
-    if ((network == "h2" || network == "grpc" || network == "xhttp") && tls.alpn.empty()) tls.alpn = {"h2"};
+    if ((network == "h2" || network == "grpc") && tls.alpn.empty()) tls.alpn = {"h2"};
     if ((network == "ws" || network == "httpupgrade") && tls.enabled && tls.alpn.empty())
         tls.alpn = {"http/1.1"};
     if (tls.enabled) s = tls_handshake(std::move(s), tls, dl);

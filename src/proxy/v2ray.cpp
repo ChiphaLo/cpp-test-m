@@ -9,6 +9,7 @@
 
 #include "proxy/crypto.hpp"
 #include "proxy/protocols.hpp"
+#include "proxy/xhttp.hpp"
 #include "proxy/transport.hpp"
 #include "proxy/vision.hpp"
 
@@ -204,7 +205,8 @@ public:
             o.has("restls-opts") || o.has("jls-opts") || o.has("tlsmirror-opts"))
             fail("unsupported TLS mode");
         tls_ = parse_tls(o, o.str("server"));
-        if (network_ == "xhttp" && !tls_.enabled) fail("xhttp requires tls: true");
+        if (network_ == "xhttp")
+            xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_);
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");
         if (tls_.reality.enabled && network_ == "ws") fail("VLESS REALITY does not support WebSocket");
 

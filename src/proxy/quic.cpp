@@ -62,6 +62,7 @@ public:
     void write_all(const void* src, std::size_t n, Deadline dl) override;
     void close() override { session_.reset(); }
     std::string remote_address() const override;
+    Id id() const { return id_; }
 
 private:
     std::shared_ptr<Session> session_;
@@ -150,6 +151,21 @@ public:
     void write_uni(Id id, std::string_view data, bool fin, Deadline dl) override {
         if ((id & 3) != 2) fail("quic: invalid local unidirectional stream");
         write(id, data, fin, dl);
+    }
+    void finish_stream(net::Stream& stream, Deadline dl) override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        if (!s) fail("quic: not a QUIC stream");
+        write(s->id(), {}, true, dl);
+    }
+    void abort_stream(net::Stream& stream, std::uint64_t error_code) noexcept override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        if (!s || closed_ || !conn_) return;
+        ngtcp2_conn_shutdown_stream(conn_, 0, s->id(), error_code);
+        try {
+            flush(net::after_ms(100));
+        } catch (...) {
+            // Best effort: the next write or read on the session sends it.
+        }
     }
     std::string recv_uni(Deadline dl) override {
         ready(dl);

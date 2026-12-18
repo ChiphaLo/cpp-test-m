@@ -48,12 +48,6 @@ struct H2Options {
 StreamPtr h2_client(StreamPtr tls, const H2Options& opt, Deadline dl);
 // HTTP/2 CONNECT tunnel, used by TrustTunnel.
 StreamPtr h2_connect_client(StreamPtr tls, const std::string& target, const Headers& headers, Deadline dl);
-// XHTTP split-stream transport: download GET plus upload POST over separate H2 sessions.
-StreamPtr xhttp_stream_up(StreamPtr upload_tls, StreamPtr download_tls, const Opts& xhttp_opts,
-                          const TlsConfig& tls, const std::string& server, Deadline dl);
-StreamPtr xhttp_packet_up(StreamPtr download_tls, const std::function<StreamPtr(Deadline)>& dial_tls,
-                          const Opts& xhttp_opts, const TlsConfig& tls,
-                          const std::string& server, Deadline dl);
 
 struct GrpcOptions {
     std::string service_name = "GunService";

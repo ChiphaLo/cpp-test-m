@@ -279,6 +279,9 @@ struct KeyCase {
     const char* format;
     const char* pass;
 };
+// Stable ctest names: the default printer shows the raw pointer bytes,
+// which change between test discovery and the run.
+void PrintTo(const KeyCase& k, std::ostream* os) { *os << k.type << ' ' << k.format << (*k.pass ? " enc" : ""); }
 
 class SshClientKey : public SshTest, public ::testing::WithParamInterface<KeyCase> {};
 TEST_P(SshClientKey, PublicKeyAuth) {

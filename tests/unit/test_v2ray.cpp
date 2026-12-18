@@ -34,8 +34,16 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     auto xhttp_packet = node(443, "vless, uuid: user, tls: true, network: xhttp, xhttp-opts: {mode: packet-up}", err);
     ASSERT_TRUE(xhttp_packet) << err;
     err.clear();
-    EXPECT_FALSE(node(443, "vless, uuid: user, network: xhttp, xhttp-opts: {mode: stream-one}", err));
-    EXPECT_NE(err.find("tls: true"), std::string::npos);
+    auto plain_xhttp = node(443, "vless, uuid: user, network: xhttp, xhttp-opts: {mode: stream-one}", err);
+    ASSERT_TRUE(plain_xhttp) << err;  // h2c, as mihomo allows
+    EXPECT_FALSE(node(443,
+                      "vless, uuid: user, network: xhttp, "
+                      "xhttp-opts: {mode: stream-one, download-settings: {path: /d}}",
+                      err));
+    EXPECT_NE(err.find("cannot be used with download-settings"), std::string::npos);
+    err.clear();
+    EXPECT_FALSE(node(443, "vless, uuid: user, network: xhttp, alpn: [h3]", err));
+    EXPECT_NE(err.find("HTTP/3 requires TLS"), std::string::npos);
     auto mux = node(443, "vless, uuid: user, smux: {enabled: true, protocol: smux}", err);
     ASSERT_TRUE(mux) << err;
     EXPECT_TRUE(mux->supports_udp());  // sing-mux carries UDP itself

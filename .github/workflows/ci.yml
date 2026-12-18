@@ -30,6 +30,8 @@ jobs:
         run: scripts/build_wgserver.sh "$RUNNER_TEMP/wgserver"
       - name: Build the Miu interop server
         run: scripts/build_miuserver.sh "$RUNNER_TEMP/miuserver"
+      - name: Build the XHTTP HTTP/3 interop server
+        run: scripts/build_xhttph3server.sh "$RUNNER_TEMP/xhttph3server"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -45,4 +47,5 @@ jobs:
           MIAOSPEED_TEST_HYSTERIA1: ${{ runner.temp }}/hysteria1
           MIAOSPEED_TEST_WGSERVER: ${{ runner.temp }}/wgserver
           MIAOSPEED_TEST_MIUSERVER: ${{ runner.temp }}/miuserver
+          MIAOSPEED_TEST_XHTTPH3: ${{ runner.temp }}/xhttph3server
         run: ctest --test-dir build --output-on-failure -L interop -j4
