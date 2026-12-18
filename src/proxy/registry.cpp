@@ -49,7 +49,10 @@ OutboundPtr make_outbound(const YAML::Node& node, std::string& err) {
         // A WireGuard outbound may list its endpoints only under `peers`.
         const auto& peers = node["peers"];
         const bool has_peers = type == "wireguard" && peers && peers.IsSequence() && peers.size() > 0;
-        if (!has_peers && (o.str("server").empty() || port < 0 || port > 65535 || (!port && !has_ports))) {
+        // Mieru checks its own port and port-range, with mihomo's messages.
+        const bool own_ports = type == "mieru";
+        if (!has_peers && !own_ports &&
+            (o.str("server").empty() || port < 0 || port > 65535 || (!port && !has_ports))) {
             err = "missing server or port";
             return nullptr;
         }

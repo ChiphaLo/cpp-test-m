@@ -155,9 +155,13 @@ WireGuard 在进程内完成 Noise IK 握手和数据加解密，隧道里的 TC
 
 Sudoku 按 mihomo 的实现把每个字节编码成数独谜题的提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持 `table-type` 的四种取值、`custom-table` / `custom-tables`、`aead-method`（`chacha20-poly1305`、`aes-128-gcm`、`none`）、`padding-min` / `padding-max`、`enable-pure-downlink: false` 的紧凑下行，以及 legacy 模式的 HTTP 伪装（`http-mask`、`path-root`）。`key` 可以是普通口令、服务端公钥，或私钥（32 字节标量或 64 字节拆分密钥，客户端自行推导公钥）。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto`、`ws`）与 `multiplex: on` 暂不支持，配置了会明确报错。
 
+## Mieru
+
+Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`（每次拨号随机选端口）、`handshake-mode`（`HANDSHAKE_NO_WAIT` 把请求随首包发出）和 `traffic-pattern`（随机数类型与长度、填充上限、低熵编码及掩码旋转，未显式设置的字段按种子推导，与官方实现一致）。每条连接单独建立底层连接，因此 `multiplexing` 只做取值校验。`traffic-pattern` 中的 TCP 分片休眠暂不执行。
+
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、Mieru、Miu、ShadowQuic 和 Masque，列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、Miu、ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 传输层方面，sing-mux 限于上文所述的 smux 单连接 TCP 模式；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
