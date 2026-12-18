@@ -32,6 +32,7 @@ struct TlsConfig {
     RealityConfig reality;
     EchConfig ech;
     bool record_at_a_time = false;   // set by Vision
+    bool tls13_only = false;         // MinVersion: TLS 1.3
 };
 
 // Reads the common TLS fields of a proxy map. `sni_key` is the option that

@@ -28,6 +28,8 @@ jobs:
         run: scripts/build_hysteria1.sh "$RUNNER_TEMP/hysteria1"
       - name: Build the WireGuard interop server
         run: scripts/build_wgserver.sh "$RUNNER_TEMP/wgserver"
+      - name: Build the Miu interop server
+        run: scripts/build_miuserver.sh "$RUNNER_TEMP/miuserver"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -42,4 +44,5 @@ jobs:
           MIAOSPEED_TEST_SSHD: ${{ runner.temp }}/sshd
           MIAOSPEED_TEST_HYSTERIA1: ${{ runner.temp }}/hysteria1
           MIAOSPEED_TEST_WGSERVER: ${{ runner.temp }}/wgserver
+          MIAOSPEED_TEST_MIUSERVER: ${{ runner.temp }}/miuserver
         run: ctest --test-dir build --output-on-failure -L interop -j4

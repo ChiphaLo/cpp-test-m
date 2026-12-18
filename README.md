@@ -159,9 +159,13 @@ Sudoku 按 mihomo 的实现把每个字节编码成数独谜题的提示格，�
 
 Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`（每次拨号随机选端口）、`handshake-mode`（`HANDSHAKE_NO_WAIT` 把请求随首包发出）和 `traffic-pattern`（随机数类型与长度、填充上限、低熵编码及掩码旋转，未显式设置的字段按种子推导，与官方实现一致）。每条连接单独建立底层连接，因此 `multiplexing` 只做取值校验。`traffic-pattern` 中的 TCP 分片休眠暂不执行。
 
+## Miu
+
+Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道，先发 PSK 的 SHA-256 令牌、填充和设置帧，再用 OPEN、DATA、END 帧承载一条流；上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新填充方案对之后的包生效。`udp: true` 时 UDP 走 UoT v2。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。与 mihomo 的差异：每次拨号单独建立通道、流结束即关闭，不做通道池，因此 `idle-session-timeout` 与 `min-idle-session` 不起作用；客户端声明 `raw=0`，不使用在外层 TLS 之外直传内层 TLS 1.3 数据的 raw 段，服务端据此全程走外层 TLS。
+
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、Miu、ShadowQuic 和 Masque，列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 传输层方面，sing-mux 限于上文所述的 smux 单连接 TCP 模式；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
@@ -194,6 +198,7 @@ ctest --test-dir build --output-on-failure -L interop
 
 - `tests/interop/test_mihomo_vision.cpp` 在本机启动独立的 VLESS 和 HTTPS 监听进程，验证 Vision + TLS、REALITY、REALITY + gRPC 和 Vision + REALITY 的 TCP、XUDP 与内层 TLS 回显。Vision 用例检查内层 TLS 1.3 的双向直传和 TLS 1.2 的普通转发，REALITY 用例检查错误公钥或 short-id 是否被拒绝。端到端用例另用签名请求检查 Vision + REALITY 的 HTTP 状态码和下载测速结果。
 - `tests/interop/test_mihomo_quic.cpp` 使用回环 UDP 转发器检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
+- `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。
 - 端到端测试在本机启动真实的 ws / wss 服务与反向连接，运行签名请求并检查每个字段。
 - `scripts/interop_go.sh <上游目录> <build目录>` 会编译上游 Go 版服务端，并用本项目的客户端代码对它发送同样的请求；

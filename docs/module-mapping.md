@@ -54,6 +54,7 @@
 | sing-quic `hysteria2/congestion` | `src/proxy/brutal.{h,c}` | Brutal 的丢包补偿、拥塞窗口与发送调度，使用锁定版 ngtcp2 的内部回调 |
 | mihomo `adapter/outbound/tuic.go`、`transport/tuic/{v4,v5}` | `src/proxy/tuic.{hpp,cpp}` | v4 令牌、v5 TLS exporter、TCP、native / quic UDP 中继与 UoT |
 | mihomo `adapter/outbound/mieru.go`、mieru `pkg/protocol`、`pkg/cipher`、`apis/trafficpattern` | `src/proxy/mieru.{hpp,cpp}` | PBKDF2 时间窗密钥、XChaCha20-Poly1305 隐式与无状态随机数、用户提示、会话与数据段元数据、填充、低熵编码、流量模式推导，TCP 底层与带重传的 UDP 底层，NO_WAIT 握手与 UDP ASSOCIATE 分帧 |
+| mihomo `adapter/outbound/miu.go`、`transport/miu` | `src/proxy/miu.{hpp,cpp}` | PSK 令牌与认证头、设置帧、OPEN/DATA/END/RESET 帧、AnyTLS 格式的填充方案与按记录切分、服务端设置与填充更新、UoT v2；不做通道池，声明 raw=0 |
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
@@ -96,4 +97,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 当前仍未实现 OpenVPN、Miu、ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 支持 HTTP/2 stream-one、stream-up 与 packet-up 选项子集，sing-mux 仅支持 smux TCP 子集 |
+| mihomo 中其余协议的原生实现 | 当前仍未实现 OpenVPN、ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 支持 HTTP/2 stream-one、stream-up 与 packet-up 选项子集，sing-mux 仅支持 smux TCP 子集 |

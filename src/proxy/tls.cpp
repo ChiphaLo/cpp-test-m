@@ -142,7 +142,7 @@ StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     o.cert_pem = cfg.certificate;
     o.key_pem = cfg.private_key;
     o.record_at_a_time = cfg.record_at_a_time;
-    o.tls13_only = cfg.record_at_a_time;
+    o.tls13_only = cfg.tls13_only || cfg.record_at_a_time;
     return net::tls_client(std::move(s), o, dl);
 }
 
