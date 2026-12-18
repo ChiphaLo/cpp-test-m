@@ -65,7 +65,6 @@ ctest --test-dir build --output-on-failure
 两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`httpupgrade`、`h2`、`grpc`、`xhttp` 和 TLS。
 `httpupgrade` 使用 HTTP/1.1 Upgrade 建立不带 WebSocket 分帧的双向字节流；可通过 `httpupgrade-opts.host`、`path` 和 `headers` 配置请求。
 `xhttp` 支持 HTTP/2 `stream-one`、基础 `stream-up`（独立 GET 下行与 POST 上行）和 `packet-up`（每次写入独立 POST）。当前只支持默认 path session/sequence、body uplink、POST 和 repeat-x padding；自定义 download/reuse settings、obfs padding、HTTP/1.1 与 HTTP/3 尚未实现。
-VLESS/VMess 的 `smux` 当前支持 sing-mux `protocol: smux` 的单连接 TCP 封装；默认 `h2mux`、`yamux`、会话复用、padding、brutal 与 UDP 均尚未实现。
 GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
 TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 基础模式；当前不支持 UDP/ICMP、QUIC、连接池/健康检查或 ECH。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
@@ -77,7 +76,7 @@ TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 基础模式；当前不支持 U
 
 STUN 映射测试需要切换目标地址。VMess 单目标模式下切换会报错，建议为支持 XUDP 的节点显式开启该模式。
 VMess 加密数据流每个方向最多使用 65536 个分块，达到上限后停止收发该方向的数据，避免重用 nonce。
-目前不支持旧版 VMess、`global-padding`、`authenticated-length`、ECH、smux 或 packetaddr。
+目前不支持旧版 VMess、`global-padding`、`authenticated-length`、ECH 或 packetaddr。`smux` 见下文 sing-mux 一节。
 
 ### VLESS Vision 与 REALITY
 
@@ -163,12 +162,21 @@ Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底�
 
 Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道，先发 PSK 的 SHA-256 令牌、填充和设置帧，再用 OPEN、DATA、END 帧承载一条流；上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新填充方案对之后的包生效。`udp: true` 时 UDP 走 UoT v2。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。与 mihomo 的差异：每次拨号单独建立通道、流结束即关闭，不做通道池，因此 `idle-session-timeout` 与 `min-idle-session` 不起作用；客户端声明 `raw=0`，不使用在外层 TLS 之外直传内层 TLS 1.3 数据的 raw 段，服务端据此全程走外层 TLS。
 
+## sing-mux（`smux`）
+
+与 mihomo 的 `adapter/parser.go` 相同，任何类型的节点只要设置 `smux.enabled: true`，都会套上一层 sing-mux（metacubex/sing-mux v0.3.12）：经该节点连接 `sp.mux.sing-box.arpa:444`，先发会话头，再在其上用 `protocol` 指定的 `h2mux`（默认）、`smux` 或 `yamux` 分出流。每条流的首包带上目标地址，服务端回状态字节，失败时报 `remote error: …`。
+
+- `padding: true` 发版本 1 的会话头，并对两个方向的前 16 次读写加长度头和 256–767 字节随机填充。服务端的 `mux-option.padding` 要求填充时，未开启填充的会话会被拒绝。
+- UDP 默认也走复用会话：一条流就是一个 UDP 关联，每个包都带目标地址，可以切换目标，节点本身不需要 `udp: true`。`only-tcp: true` 时 UDP 交回节点自身的实现。
+- `brutal-opts` 在每个新会话上先做一次带宽交换，把 `down` 告诉服务端；服务端未开启或开启失败时拨号报 `brutal exchange: remote error: …`。与 Go 版一样，本地套接字设置 TCP Brutal 拥塞控制失败不影响连接，C++ 版直接跳过这一步。
+- 与 mihomo 的差异：每次拨号和每个 UDP 关联单独建立会话，流关闭即关闭会话，不做会话池，因此 `max-connections`、`min-streams` 和 `max-streams` 只做解析；`statistic` 不起作用。
+
 ## 未实现与已知差异
 
 运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
-传输层方面，sing-mux 限于上文所述的 smux 单连接 TCP 模式；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
+传输层方面，sing-mux 不做会话池（见上文）；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
 
 其他有意或暂时的差异：
 
@@ -199,6 +207,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_vision.cpp` 在本机启动独立的 VLESS 和 HTTPS 监听进程，验证 Vision + TLS、REALITY、REALITY + gRPC 和 Vision + REALITY 的 TCP、XUDP 与内层 TLS 回显。Vision 用例检查内层 TLS 1.3 的双向直传和 TLS 1.2 的普通转发，REALITY 用例检查错误公钥或 short-id 是否被拒绝。端到端用例另用签名请求检查 Vision + REALITY 的 HTTP 状态码和下载测速结果。
 - `tests/interop/test_mihomo_quic.cpp` 使用回环 UDP 转发器检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
+- `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。
 - 端到端测试在本机启动真实的 ws / wss 服务与反向连接，运行签名请求并检查每个字段。
 - `scripts/interop_go.sh <上游目录> <build目录>` 会编译上游 Go 版服务端，并用本项目的客户端代码对它发送同样的请求；

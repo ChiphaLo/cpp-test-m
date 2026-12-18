@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "proxy/crypto.hpp"
-#include "proxy/mux.hpp"
 #include "proxy/protocols.hpp"
 #include "proxy/transport.hpp"
 #include "proxy/vision.hpp"
@@ -201,14 +200,6 @@ public:
         id_ = user_id(uuid);
         network_ = lower(o.str("network"));
         if (!known_network(network_)) fail("unsupported network: " + network_);
-        const Opts smux = o.sub("smux");
-        sing_mux_ = smux.boolean("enabled");
-        if (sing_mux_) {
-            const std::string protocol = lower(smux.str("protocol", "h2mux"));
-            if (protocol != "smux") fail("sing-mux: only protocol: smux is supported");
-            if (smux.boolean("padding")) fail("sing-mux: smux padding is not supported");
-            if (smux.sub("brutal-opts").boolean("enabled")) fail("sing-mux: brutal is not supported");
-        }
         if (o.sub("ech-opts").boolean("enable") || o.has("shadow-tls-opts") ||
             o.has("restls-opts") || o.has("jls-opts") || o.has("tlsmirror-opts"))
             fail("unsupported TLS mode");
@@ -254,18 +245,12 @@ public:
     }
 
     std::string type_name() const override { return vless_ ? "Vless" : "Vmess"; }
-    bool supports_udp() const override { return udp_ && !sing_mux_; }
+    bool supports_udp() const override { return udp_; }
     StreamPtr dial(const std::string& host, std::uint16_t p, Deadline dl) override {
-        if (sing_mux_) {
-            StreamPtr carrier = open_transport(opts_, server, port, tls_, network_, dl);
-            carrier = connect(std::move(carrier), address("sp.mux.sing-box.arpa", 444), V2Command::Tcp, dl);
-            return sing_mux_smux_client(std::move(carrier), host, p, dl);
-        }
         const auto dst = address(host, p);
         return connect(open_transport(opts_, server, port, tls_, network_, dl), dst, V2Command::Tcp, dl);
     }
     PacketConnPtr listen_packet(Deadline dl) override {
-        if (sing_mux_) fail("sing-mux smux UDP is not supported");
         if (!udp_) return Outbound::listen_packet(dl);
         auto s = open_transport(opts_, server, port, tls_, network_, dl);
         if (xudp_) return std::make_unique<Xudp>(connect(std::move(s), {}, V2Command::Mux, dl));
@@ -282,7 +267,7 @@ private:
         return std::make_unique<VisionStream>(std::move(vl), *tls, id_);
     }
     Opts opts_;
-    bool vless_, udp_, xudp_, vision_ = false, sing_mux_ = false;
+    bool vless_, udp_, xudp_, vision_ = false;
     std::string id_, network_, cipher_;
     TlsConfig tls_;
 };

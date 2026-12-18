@@ -35,8 +35,6 @@ StreamPtr x365_stream(StreamPtr inner, const std::string& uuid, const std::strin
 // by the obfs layers that wrap a Shadowsocks stream). `key` is the master
 // key (EVP_BytesToKey of the password).
 StreamPtr ss_aead_stream(StreamPtr inner, const std::string& method, const std::string& key);
-// Reads the `smux` option: when enabled, the stream is multiplexed.
-bool mux_enabled(const Opts& o);
 
 // Common outbound fields.
 void fill_common(Outbound& ob, const Opts& o);

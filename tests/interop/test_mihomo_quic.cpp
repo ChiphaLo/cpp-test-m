@@ -91,6 +91,30 @@ void run_quic(QuicMode mode) {
 TEST(MihomoHysteria2, TcpAndUdp) { run_quic(QuicMode::Hysteria2); }
 TEST(MihomoHysteria2, Salamander) { run_quic(QuicMode::Hysteria2Salamander); }
 TEST(MihomoTuic, V4Native) { run_quic(QuicMode::TuicV4Native); }
+
+// sing-mux wraps any outbound: one h2mux session per dial over a Hysteria2
+// stream, with UDP inside the mux instead of QUIC datagrams.
+TEST(MihomoHysteria2, SingMuxH2muxPadding) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    interop::QuicCase test(QuicMode::Hysteria2);
+    test.listener.pop_back();
+    test.listener += ", mux-option: {padding: true}}";
+    test.proxy.pop_back();
+    test.proxy += ", smux: {enabled: true, padding: true}}";
+    interop::MihomoServer server({test.listener});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    std::string err;
+    auto ob = ms::proxy::make_outbound(YAML::Load(test.proxy), err);
+    ASSERT_TRUE(ob) << err;
+    EXPECT_EQ(ob->type_name(), "Hysteria2");
+    auto echo = interop::echo_server();
+    try {
+        ASSERT_NO_FATAL_FAILURE(interop::check_tcp_echo(*ob, echo->port(), 1 << 20));
+        ASSERT_NO_FATAL_FAILURE(check_udp(*ob, 8000));
+    } catch (const std::exception& e) {
+        FAIL() << e.what() << "\n" << server.log_text();
+    }
+}
 TEST(MihomoTuic, V4Quic) { run_quic(QuicMode::TuicV4Quic); }
 TEST(MihomoTuic, V5Native) { run_quic(QuicMode::TuicV5Native); }
 TEST(MihomoTuic, V5Quic) { run_quic(QuicMode::TuicV5Quic); }

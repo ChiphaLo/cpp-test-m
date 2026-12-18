@@ -4,7 +4,6 @@
 #include <cstring>
 
 #include "proxy/transport.hpp"
-#include "proxy/mux.hpp"
 
 namespace {
 
@@ -53,46 +52,6 @@ TEST(HttpUpgrade, RejectsNonUpgradeResponse) {
     EXPECT_THROW(ms::proxy::apply_network(std::move(pipe), opts, "httpupgrade", {}, "origin.example", 443,
                                           ms::net::after_ms(1000)),
                  ms::net::NetError);
-}
-
-TEST(SingMux, OpensSmuxTcpStreamWithProtocolAndDestinationHeaders) {
-    auto pipe = std::make_unique<Pipe>();
-    Pipe* wire = pipe.get();
-    std::string response;
-    response.push_back(1);  // smux v1
-    response.push_back(2);  // PSH
-    response.push_back(3);  // len low
-    response.push_back(0);  // len high
-    response.push_back(3);  // stream id low
-    response.append(3, '\0');
-    response.push_back(0);  // sing-mux stream success
-    response += "ok";
-    wire->input = response;
-
-    auto stream = ms::proxy::sing_mux_smux_client(std::move(pipe), "example.com", 443, ms::net::after_ms(1000));
-    stream->write_all("hi", ms::net::after_ms(1000));
-    EXPECT_EQ(stream->read_all(ms::net::after_ms(1000)), "ok");
-
-    std::string expected("\0\0", 2);  // sing-mux v0, smux
-    expected.push_back(1);              // smux SYN
-    expected.push_back(0);
-    expected.append(2, '\0');
-    expected.push_back(3);
-    expected.append(3, '\0');
-    expected.push_back(1);  // smux PSH
-    expected.push_back(2);
-    expected.push_back(19); // little-endian payload length
-    expected.push_back(0);
-    expected.push_back(3);  // stream id
-    expected.append(3, '\0');
-    expected.append("\0\0", 2); // TCP flags
-    expected.push_back(3);        // SOCKS domain address
-    expected.push_back(11);
-    expected += "example.com";
-    expected.push_back(static_cast<char>(1));
-    expected.push_back(static_cast<char>(0xbb));
-    expected += "hi";
-    EXPECT_EQ(wire->output, expected);
 }
 
 }  // namespace

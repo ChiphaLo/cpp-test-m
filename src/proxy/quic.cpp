@@ -566,7 +566,6 @@ QuicOptions::QuicOptions(const Opts& o) {
     if (o.sub("ech-opts").boolean("enable") || o.has("reality-opts") || !o.str("certificate").empty() ||
         !o.str("private-key").empty() || !o.str("name-cert-verify").empty())
         fail("quic: unsupported TLS options");
-    if (o.sub("smux").boolean("enabled")) fail("quic: smux is unsupported");
     for (const auto* key : {"sni", "servername", "fingerprint", "skip-cert-verify"}) {
         if (o.has(key) && !o.node()[key].IsScalar()) fail(std::string("quic: invalid ") + key);
     }

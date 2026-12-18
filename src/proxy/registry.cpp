@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "proxy/protocols.hpp"
+#include "proxy/singmux.hpp"
 
 namespace ms::proxy {
 
@@ -58,7 +59,11 @@ OutboundPtr make_outbound(const YAML::Node& node, std::string& err) {
         }
         try {
             OutboundPtr ob = e.build(o, err);
-            if (ob) fill_common(*ob, o);
+            if (!ob) return nullptr;
+            fill_common(*ob, o);
+            // adapter/parser.go: `smux.enabled` wraps any proxy in sing-mux.
+            const Opts smux = o.sub("smux");
+            if (smux.valid() && smux.boolean("enabled")) ob = singmux::wrap(std::move(ob), singmux::parse_options(smux));
             return ob;
         } catch (const std::exception& ex) {
             err = ex.what();

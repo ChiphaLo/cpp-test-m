@@ -38,10 +38,13 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     EXPECT_NE(err.find("tls: true"), std::string::npos);
     auto mux = node(443, "vless, uuid: user, smux: {enabled: true, protocol: smux}", err);
     ASSERT_TRUE(mux) << err;
-    EXPECT_FALSE(mux->supports_udp());
+    EXPECT_TRUE(mux->supports_udp());  // sing-mux carries UDP itself
+    auto only_tcp = node(443, "vless, uuid: user, smux: {enabled: true, only-tcp: true}", err);
+    ASSERT_TRUE(only_tcp) << err;
+    EXPECT_FALSE(only_tcp->supports_udp());
     err.clear();
-    EXPECT_FALSE(node(443, "vless, uuid: user, smux: {enabled: true}", err));
-    EXPECT_NE(err.find("protocol: smux"), std::string::npos);
+    EXPECT_FALSE(node(443, "vless, uuid: user, smux: {enabled: true, protocol: mplex}", err));
+    EXPECT_EQ(err, "unknown protocol: mplex");
 
     for (auto options : {"vmess", "vless", "vmess, uuid: user, alterId: 1", "vmess, uuid: user, cipher: aes-128-cfb",
                          "vmess, uuid: user, authenticated-length: true", "vmess, uuid: user, global-padding: true",
