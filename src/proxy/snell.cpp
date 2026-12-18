@@ -398,10 +398,13 @@ public:
         header += h;
         put_be16(header, p);
         auto c = open(dl);
-        auto s = std::make_unique<SnellStream>(std::move(c), std::move(header));
-        // mihomo writes the request header as soon as the connection is up.
-        s->write_all("", 0, dl);
-        return s;
+        // mihomo's client writes the header as soon as the connection is up.
+        // Sending it with the first payload instead (or before the first
+        // read) avoids a race in mihomo's server: its tunnel peeks the
+        // client's first bytes and cancels that read with a deadline once
+        // the target is dialled. If no payload has arrived by then, the
+        // buffered timeout ends the relay ("Remote EOF").
+        return std::make_unique<SnellStream>(std::move(c), std::move(header));
     }
 
     PacketConnPtr listen_packet(Deadline dl) override {

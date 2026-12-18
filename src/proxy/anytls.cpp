@@ -247,12 +247,9 @@ private:
         try {
             conn_->read_exact(h, sizeof h, dl);
         } catch (const NetError& e) {
-            if (e.kind() == NetError::Kind::Closed) {
-                // The session died; the stream sees EOF (net.ErrClosed).
-                eof_ = true;
-                return;
-            }
+            // Without a FIN the session died under the stream (net.ErrClosed).
             broken_ = true;
+            if (e.kind() == NetError::Kind::Closed) fail("anytls: session closed by server");
             throw;
         }
         const std::uint32_t sid = (std::uint32_t(h[1]) << 24) | (std::uint32_t(h[2]) << 16) |
