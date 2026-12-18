@@ -13,7 +13,9 @@ namespace ms::proxy {
 
 void fill_common(Outbound& ob, const Opts& o) {
     ob.name = o.str("name");
-    ob.server = o.str("server");
+    // An outbound whose endpoints live elsewhere (WireGuard `peers`) may
+    // have set its own representative server.
+    if (const auto server = o.str("server"); !server.empty() || ob.server.empty()) ob.server = server;
     // A hopping outbound can supply a representative port for proxy_info().
     if (!ob.port) ob.port = static_cast<std::uint16_t>(o.integer("port"));
 }

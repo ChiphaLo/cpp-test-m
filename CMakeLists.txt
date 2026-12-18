@@ -92,6 +92,7 @@ target_link_libraries(miaospeed_lib PUBLIC
     miaospeed::quickjs
     miaospeed::nghttp2
     BLAKE3::blake3
+    miaospeed::lwip
     Threads::Threads)
 if(MIAOSPEED_WITH_QUIC)
     target_link_libraries(miaospeed_lib PUBLIC ngtcp2_crypto_ossl_static)

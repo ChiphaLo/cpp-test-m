@@ -46,7 +46,10 @@ OutboundPtr make_outbound(const YAML::Node& node, std::string& err) {
         if (type != e.type) continue;
         const std::int64_t port = o.integer("port");
         const bool has_ports = (type == "hysteria2" || type == "hysteria") && !o.str("ports").empty();
-        if (o.str("server").empty() || port < 0 || port > 65535 || (!port && !has_ports)) {
+        // A WireGuard outbound may list its endpoints only under `peers`.
+        const auto& peers = node["peers"];
+        const bool has_peers = type == "wireguard" && peers && peers.IsSequence() && peers.size() > 0;
+        if (!has_peers && (o.str("server").empty() || port < 0 || port > 65535 || (!port && !has_ports))) {
             err = "missing server or port";
             return nullptr;
         }

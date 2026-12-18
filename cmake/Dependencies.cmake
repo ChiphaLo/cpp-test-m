@@ -125,6 +125,31 @@ if(MIAOSPEED_WITH_QUIC)
     miaospeed_add_ngtcp2()
 endif()
 
+# lwIP: the userspace TCP/IP stack behind WireGuard. Only its core is
+# built (no sockets or netconn), with the settings in src/proxy/lwip.
+FetchContent_Declare(lwip
+    GIT_REPOSITORY https://github.com/lwip-tcpip/lwip.git
+    GIT_TAG STABLE-2_2_1_RELEASE
+    GIT_SHALLOW ON
+    SOURCE_SUBDIR do-not-build
+    EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(lwip)
+set(LWIP_CORE ${lwip_SOURCE_DIR}/src/core)
+add_library(miaospeed_lwip STATIC
+    ${LWIP_CORE}/def.c ${LWIP_CORE}/inet_chksum.c ${LWIP_CORE}/init.c ${LWIP_CORE}/ip.c
+    ${LWIP_CORE}/mem.c ${LWIP_CORE}/memp.c ${LWIP_CORE}/netif.c ${LWIP_CORE}/pbuf.c
+    ${LWIP_CORE}/raw.c ${LWIP_CORE}/stats.c ${LWIP_CORE}/sys.c ${LWIP_CORE}/tcp.c
+    ${LWIP_CORE}/tcp_in.c ${LWIP_CORE}/tcp_out.c ${LWIP_CORE}/timeouts.c ${LWIP_CORE}/udp.c
+    ${LWIP_CORE}/ipv4/icmp.c ${LWIP_CORE}/ipv4/ip4.c ${LWIP_CORE}/ipv4/ip4_addr.c
+    ${LWIP_CORE}/ipv4/ip4_frag.c
+    ${LWIP_CORE}/ipv6/icmp6.c ${LWIP_CORE}/ipv6/inet6.c ${LWIP_CORE}/ipv6/ip6.c
+    ${LWIP_CORE}/ipv6/ip6_addr.c ${LWIP_CORE}/ipv6/ip6_frag.c ${LWIP_CORE}/ipv6/nd6.c)
+target_include_directories(miaospeed_lwip SYSTEM PUBLIC
+    ${lwip_SOURCE_DIR}/src/include
+    ${CMAKE_CURRENT_LIST_DIR}/../src/proxy/lwip)
+set_target_properties(miaospeed_lwip PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(miaospeed::lwip ALIAS miaospeed_lwip)
+
 if(MIAOSPEED_WITH_MAXMINDDB)
     find_path(MAXMINDDB_INCLUDE_DIR maxminddb.h)
     find_library(MAXMINDDB_LIBRARY maxminddb)

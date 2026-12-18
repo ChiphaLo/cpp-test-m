@@ -25,7 +25,6 @@ OutboundPtr make_tuic(const Opts&, std::string& err) {
 #endif
 MS_PENDING(make_shadowquic, "ShadowQuic")
 MS_PENDING(make_masque, "Masque")
-MS_PENDING(make_wireguard, "WireGuard")
 MS_PENDING(make_openvpn, "OpenVPN")
 MS_PENDING(make_mieru, "Mieru")
 MS_PENDING(make_sudoku, "Sudoku")
