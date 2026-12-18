@@ -27,7 +27,6 @@ MS_PENDING(make_shadowquic, "ShadowQuic")
 MS_PENDING(make_masque, "Masque")
 MS_PENDING(make_openvpn, "OpenVPN")
 MS_PENDING(make_mieru, "Mieru")
-MS_PENDING(make_sudoku, "Sudoku")
 MS_PENDING(make_miu, "Miu")
 
 }  // namespace ms::proxy

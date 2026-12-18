@@ -151,9 +151,13 @@ congestion-controller: cubic
 
 WireGuard 在进程内完成 Noise IK 握手和数据加解密，隧道里的 TCP 与 UDP 由内置的 lwIP 用户态协议栈承载，不需要 TUN 设备或 root 权限。支持单个对端或 `peers` 列表（按 `allowed-ips` 最长前缀选对端）、`pre-shared-key`、`reserved`（三个数字或 base64，用于 WARP）、`mtu`（默认 1408）、`persistent-keepalive`、`ip` 与 `ipv6`。设置 `remote-dns-resolve: true` 和 `dns` 时，域名经隧道内的 DNS 服务器解析，否则用本机解析。密钥轮换和 cookie 回应按协议处理。暂不支持 `amnezia-wg-option`，配置了会明确报错。
 
+## Sudoku
+
+Sudoku 按 mihomo 的实现把每个字节编码成数独谜题的提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持 `table-type` 的四种取值、`custom-table` / `custom-tables`、`aead-method`（`chacha20-poly1305`、`aes-128-gcm`、`none`）、`padding-min` / `padding-max`、`enable-pure-downlink: false` 的紧凑下行，以及 legacy 模式的 HTTP 伪装（`http-mask`、`path-root`）。`key` 可以是普通口令、服务端公钥，或私钥（32 字节标量或 64 字节拆分密钥，客户端自行推导公钥）。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto`、`ws`）与 `multiplex: on` 暂不支持，配置了会明确报错。
+
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、Mieru、Sudoku、Miu、ShadowQuic 和 Masque，列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、Mieru、Miu、ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 传输层方面，sing-mux 限于上文所述的 smux 单连接 TCP 模式；XHTTP 限于上述 HTTP/2 模式与选项子集。ECH 配置会在解析时明确报错，不会静默退化为普通 TLS。
