@@ -1,8 +1,8 @@
 // A small TLS 1.3 client written for the protocols that need control over
 // the handshake that OpenSSL does not give: REALITY (the session ID carries
 // an authenticator computed from the ClientHello and the X25519 key share),
-// ShadowTLS v3 (HMAC-tagged session ID and records) and XTLS Vision
-// (record-exact reads). Ordinary TLS goes through OpenSSL (net/tls.hpp).
+// and ShadowTLS v3 (HMAC-tagged session ID and records). Ordinary TLS
+// goes through OpenSSL (net/tls.hpp). Both support Vision's direct mode.
 //
 // Supported: TLS 1.3 only; X25519 key exchange; AES-128-GCM, AES-256-GCM
 // and ChaCha20-Poly1305; certificate chain and CertificateVerify checks
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "net/stream.hpp"
+#include "net/tls.hpp"
 
 namespace ms::proxy {
 
@@ -29,20 +29,15 @@ struct MiniTlsOptions {
     std::function<std::string(const std::string& hello, const std::string& random, const std::string& x25519_priv,
                               const std::string& x25519_pub)>
         session_id;
-    // Called with the DER certificate chain. Return 1 to accept (chain and
-    // CertificateVerify checks are skipped), -1 to reject, 0 for the normal
-    // checks.
-    std::function<int(const std::vector<std::string>& chain)> certificate;
+    // Replaces PKI chain verification and throws on rejection. TLS 1.3
+    // CertificateVerify is mandatory even with a custom trust anchor.
+    std::function<void(const std::vector<std::string>& chain)> verify_chain;
     // Mimic a browser's ClientHello layout (GREASE, extension order).
     bool browser_like = true;
 };
 
-class MiniTlsConn : public net::Stream {
+class MiniTlsConn : public net::TlsConn {
 public:
-    virtual std::string negotiated_alpn() const = 0;
-    virtual net::Stream& inner() = 0;
-    // Undecrypted bytes read past the last record (Vision "direct" mode).
-    virtual std::string take_unconsumed() = 0;
     // ShadowTLS-style access to the record layer: the shared secrets.
     virtual std::string server_random() const = 0;
 };

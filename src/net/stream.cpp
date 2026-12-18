@@ -222,7 +222,7 @@ public:
         error_code sec = asio::error::would_block;
         sock_.async_send_to(asio::buffer(buf, n), udp::endpoint(addr, to.port),
                             [&](const error_code& e, std::size_t) { sec = e; });
-        if (!run_until(ioc_, dl, [&] { sock_.cancel(ec); }))
+        if (!run_until(ioc_, dl, [&] { sock_.cancel(ec); }) && sec)
             throw NetError(NetError::Kind::Timeout, "udp write: i/o timeout");
         if (sec) throw NetError(kind_of(sec), "udp write: " + sec.message());
     }
@@ -236,7 +236,10 @@ public:
             got = k;
         });
         error_code ig;
-        if (!run_until(ioc_, dl, [&] { sock_.cancel(ig); }))
+        // A receive may win the race with cancel(). run_until drains the
+        // completion handler in either case. Never discard a packet that
+        // already left the socket queue when a short QUIC timer fired.
+        if (!run_until(ioc_, dl, [&] { sock_.cancel(ig); }) && rec)
             throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
         if (rec) throw NetError(kind_of(rec), "udp read: " + rec.message());
         auto a = sender.address();

@@ -7,7 +7,7 @@
 | Go | C++ | 说明 |
 | --- | --- | --- |
 | `main.go`, `cli.go` | `src/cli/main.cpp` | 子命令分发、`-version`、帮助文字 |
-| `cli_server.go` | `src/cli/main.cpp`（`run_server`） | 全部 server 参数、`-demo` 链接、`-connect` 校验；新增 `-mihomo` |
+| `cli_server.go` | `src/cli/main.cpp`（`run_server`） | server 参数、`-demo` 链接、`-connect` 校验 |
 | `cli_script.go` | `src/cli/main.cpp`（`run_script`） | |
 | `cli_misc.go`, `utils/archive.go` | `src/cli/main.cpp`（`run_misc`）, `src/core/tar.{hpp,cpp}` | GeoLite2 下载与解包 |
 | Go `flag` 包 | `src/core/flags.{hpp,cpp}` | 同样的语法、报错与帮助格式 |
@@ -43,8 +43,18 @@
 | `vendors/local` | `src/vendors/vendor.cpp`（`LocalVendor`） | 额外支持 UDP |
 | `vendors/invalid` | `src/vendors/vendor.cpp`（`InvalidVendor`） | |
 | `vendors/clash` | `src/vendors/clash.{hpp,cpp}` | 解析单个 mihomo 节点 |
-| mihomo 适配器 | `src/vendors/outbound.{hpp,cpp}` | 原生：socks5、http、shadowsocks AEAD、trojan |
-| （无） | `src/vendors/mihomo_sidecar.{hpp,cpp}` | 其他协议交给外部 mihomo 进程 |
+| mihomo `adapter/parser.go` | `src/proxy/registry.cpp`、`base.{hpp,cpp}` | 节点类型注册与公共选项 |
+| mihomo `adapter/outbound` | `src/proxy/simple.cpp`、`shadowsocks.cpp` | SOCKS5、HTTP、Trojan、Shadowsocks |
+| mihomo `adapter/outbound/{vmess,vless}.go`、`transport/vless`、sing-vmess `xudp.go` | `src/proxy/v2ray.{hpp,cpp}` | 传输选择、地址、VLESS v0、VMess 单目标 UDP、XUDP |
+| mihomo `transport/vless/vision` | `src/proxy/vision.{hpp,cpp}`、`src/net/tls.cpp` | Vision 分帧、内层 TLS 识别、分方向切换直传和交付预读数据 |
+| mihomo `component/tls`、uTLS REALITY | `src/proxy/tls.cpp`、`src/proxy/minitls.cpp` | REALITY X25519 握手、临时证书认证与 TLS 1.3 签名校验 |
+| sing-vmess `client.go`、`protocol.go` | `src/proxy/vmess.cpp` | VMess AEAD 握手、响应认证与分块 |
+| quic-go、mihomo QUIC 传输 | `src/proxy/quic.{hpp,cpp}`、`src/net/tls_internal.hpp` | ngtcp2、TLS 1.3、单向流、双向流、DATAGRAM、拥塞控制和截止时间 |
+| mihomo `adapter/outbound/hysteria2.go`、sing-quic `hysteria2` | `src/proxy/hysteria2.{hpp,cpp}`、`quic.cpp` | HTTP/3 认证、静态 QPACK、Salamander、TCP、UDP 分片、端口跳跃与速率协商 |
+| sing-quic `hysteria2/congestion` | `src/proxy/brutal.{h,c}` | Brutal 的丢包补偿、拥塞窗口与发送调度，使用锁定版 ngtcp2 的内部回调 |
+| mihomo `adapter/outbound/tuic.go`、`transport/tuic/{v4,v5}` | `src/proxy/tuic.{hpp,cpp}` | v4 令牌、v5 TLS exporter、TCP、native / quic UDP 中继与 UoT |
+| sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
+| mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 
 ## 测试宏与结果项
 
@@ -84,4 +94,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 体量过大，先用 sidecar 替代，见 README |
+| mihomo 中其余协议的原生实现 | 见 `src/proxy/pending.cpp`。不支持的节点在解析阶段返回错误 |

@@ -3,7 +3,12 @@
 include(FetchContent)
 
 find_package(Threads REQUIRED)
-find_package(OpenSSL 1.1.1 REQUIRED)
+# The native proxy core uses OpenSSL 3 providers and EVP_CIPHER_fetch.
+if(MIAOSPEED_WITH_QUIC)
+    find_package(OpenSSL 3.5 REQUIRED)
+else()
+    find_package(OpenSSL 3.0 REQUIRED)
+endif()
 find_package(ZLIB REQUIRED)
 
 # Boost.Asio / Boost.Beast are header-only.
@@ -96,6 +101,29 @@ else()
     target_compile_definitions(miaospeed_nghttp2 INTERFACE NGHTTP2_STATICLIB)
 endif()
 add_library(miaospeed::nghttp2 ALIAS miaospeed_nghttp2)
+
+# Limit ngtcp2's generic CMake switches to its own subdirectory.
+function(miaospeed_add_ngtcp2)
+    set(ENABLE_LIB_ONLY ON)
+    set(ENABLE_STATIC_LIB ON)
+    set(ENABLE_SHARED_LIB OFF)
+    set(ENABLE_OPENSSL ON)
+    set(BUILD_TESTING OFF)
+    FetchContent_Declare(ngtcp2
+        URL https://codeload.github.com/ngtcp2/ngtcp2/tar.gz/refs/tags/v1.26.0
+        URL_HASH SHA256=bbaa61613f9e79619075f1ce5347f7aa008fd4ee4ffd6964afba4a48ec1dd689
+        EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(ngtcp2)
+
+    # Brutal uses the internal CC callbacks of this pinned ngtcp2 release.
+    # Build the adapter with the same private config.h, flags and struct
+    # layout as the library. Leave the fetched files untouched.
+    target_sources(ngtcp2_static PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/proxy/brutal.c")
+    target_include_directories(ngtcp2_static PRIVATE "${ngtcp2_SOURCE_DIR}/lib")
+endfunction()
+if(MIAOSPEED_WITH_QUIC)
+    miaospeed_add_ngtcp2()
+endif()
 
 if(MIAOSPEED_WITH_MAXMINDDB)
     find_path(MAXMINDDB_INCLUDE_DIR maxminddb.h)

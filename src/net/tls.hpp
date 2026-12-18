@@ -28,8 +28,8 @@ struct TlsOptions {
 class TlsConn : public Stream {
 public:
     virtual std::string negotiated_alpn() const = 0;
-    // Bytes received from the inner stream that the TLS engine has not
-    // consumed yet; only meaningful with record_at_a_time.
+    // At Vision's Direct boundary, return unread plaintext from this record
+    // followed by any raw read-ahead. Only valid in record_at_a_time mode.
     virtual std::string take_unconsumed() = 0;
     // The stream below TLS (still owned by this object).
     virtual Stream& inner() = 0;

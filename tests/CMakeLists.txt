@@ -1,6 +1,9 @@
 include(GoogleTest)
 
 file(GLOB UNIT_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/unit/*.cpp)
+if(NOT MIAOSPEED_WITH_QUIC)
+    list(FILTER UNIT_SOURCES EXCLUDE REGEX "/test_(quic|tuic|hysteria2|brutal)\\.cpp$")
+endif()
 add_executable(miaospeed_unit_tests ${UNIT_SOURCES})
 target_link_libraries(miaospeed_unit_tests PRIVATE miaospeed_lib GTest::gtest_main)
 target_compile_definitions(miaospeed_unit_tests PRIVATE
@@ -19,6 +22,9 @@ endif()
 # Interop: native outbounds against a real mihomo server
 # (MIAOSPEED_TEST_MIHOMO=/path/to/mihomo; skipped when unset).
 file(GLOB INTEROP_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/interop/*.cpp)
+if(NOT MIAOSPEED_WITH_QUIC)
+    list(FILTER INTEROP_SOURCES EXCLUDE REGEX "/test_mihomo_quic\\.cpp$")
+endif()
 if(INTEROP_SOURCES)
     add_executable(miaospeed_interop_tests ${INTEROP_SOURCES})
     target_link_libraries(miaospeed_interop_tests PRIVATE miaospeed_lib GTest::gtest_main)

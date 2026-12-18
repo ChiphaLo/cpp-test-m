@@ -2,15 +2,14 @@
 // signed requests against the Local vendor and a local HTTP target.
 #include <gtest/gtest.h>
 
-#include <spawn.h>
-#include <sys/wait.h>
-
 #include <atomic>
-#include <filesystem>
-#include <fstream>
+#include <charconv>
+#include <cstdlib>
 #include <thread>
 
+#include "../interop/mihomo_harness.hpp"
 #include "../unit/test_util.hpp"
+#include "../unit/udp_server.hpp"
 #include "core/challenge.hpp"
 #include "core/config.hpp"
 #include "core/json.hpp"
@@ -29,12 +28,27 @@ using testsupport::TestServer;
 namespace {
 
 const char* kToken = "e2e-token";
+constexpr std::size_t kDownloadBytes = 1024 * 1024;
 
-// An HTTP target that answers 204 to every request on a keep-alive connection.
+// A keep-alive ping target and a bounded, paced download on the same host.
 std::unique_ptr<TestServer> make_target() {
     return std::make_unique<TestServer>([](net::Stream& s) {
         while (true) {
-            if (testsupport::read_http_head(s).empty()) return;
+            const auto head = testsupport::read_http_head(s);
+            if (head.empty()) return;
+            if (head.starts_with("GET /download ")) {
+                const auto dl = net::after_ms(2000);
+                s.write_all("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(kDownloadBytes) +
+                                "\r\nConnection: close\r\n\r\n", dl);
+                // The speed macro discards bytes received before all workers
+                // are ready. Keep sending throughout its one-second sample.
+                const std::string chunk(16384, 'd');
+                for (std::size_t sent = 0; sent < kDownloadBytes; sent += chunk.size()) {
+                    std::this_thread::sleep_for(25ms);
+                    s.write_all(chunk, dl);
+                }
+                return;
+            }
             s.write_all(std::string("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"), net::after_ms(2000));
         }
     });
@@ -297,64 +311,122 @@ TEST(Interop, ExternalServer) {
     EXPECT_EQ(run_session(*d2.conn, bad).error, "cannot verify the request, please check your token");
 }
 
-// A full session over a vmess node, with a real mihomo process as the vmess
-// server. Needs a mihomo binary: MIAOSPEED_TEST_MIHOMO=/path/to/mihomo.
-TEST_F(E2E, VmessAgainstMihomoServer) {
-    const char* mihomo = std::getenv("MIAOSPEED_TEST_MIHOMO");
-    if (!mihomo || !*mihomo) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
-    const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-111111111111";
-    // Pick a free port for the vmess inbound.
-    std::uint16_t vport = 0;
-    {
-        TestServer probe([](net::Stream&) {});
-        vport = probe.port();
-    }
-    auto dir = std::filesystem::temp_directory_path() / ("ms-vmess-" + std::to_string(::getpid()));
-    std::filesystem::create_directories(dir);
-    std::ofstream(dir / "config.yaml") << "log-level: warning\nipv6: false\nlisteners:\n"
-                                          "  - {name: vm-in, type: vmess, listen: 127.0.0.1, port: "
-                                       << vport << ", users: [{username: u1, uuid: " << uuid << ", alterId: 0}]}\n";
-    const std::string d = dir.string();
-    char* argv[] = {const_cast<char*>(mihomo), const_cast<char*>("-d"), const_cast<char*>(d.c_str()), nullptr};
-    pid_t pid = 0;
-    ASSERT_EQ(posix_spawn(&pid, mihomo, nullptr, nullptr, argv, environ), 0);
-    // Wait for the inbound to accept connections.
-    bool up = false;
-    for (int i = 0; i < 100 && !up; ++i) {
-        try {
-            net::system_dialer()("127.0.0.1", vport, net::Network::Tcp, net::after_ms(200));
-            up = true;
-        } catch (...) {
-            std::this_thread::sleep_for(100ms);
-        }
-    }
-    ASSERT_TRUE(up) << "vmess server did not start";
+// Exercise the entire path from a signed request to the returned matrices.
+static void check_mihomo_session(const std::string& listener, const std::string& proxy, const std::string& vport,
+                                 const std::string& expected_type, bool check_speed, std::uint16_t stun_port = 0) {
+    interop::MihomoServer mihomo({listener});
+    ASSERT_TRUE(mihomo.ready()) << mihomo.log_text();
 
     if (std::getenv("MIAOSPEED_TEST_DEBUG")) log::set_level(log::Level::Debug);
     auto target = make_target();
-    service::Server server;
-    server.start();
+    // Reuse the same signed requests to verify the actual packaged executable.
+    std::optional<service::Server> server;
+    std::uint16_t port = 0;
+    if (const char* external = std::getenv("MIAOSPEED_TEST_CPP_PORT")) {
+        const auto end = external + std::string_view(external).size();
+        const auto r = std::from_chars(external, end, port);
+        ASSERT_TRUE(r.ec == std::errc() && r.ptr == end && port) << "invalid MIAOSPEED_TEST_CPP_PORT";
+    } else {
+        server.emplace().start();
+        port = server->port();
+    }
     auto req = make_request(target->port());
     req.Vendor = "Clash";
-    req.Nodes = std::vector<protocol::RequestNode>{
-        {"vm1", "{name: vm1, type: vmess, server: 127.0.0.1, port: " + std::to_string(vport) + ", uuid: " + uuid +
-                    ", alterId: 0, cipher: auto, udp: true}"}};
+    req.Nodes = std::vector<protocol::RequestNode>{{"vm1", proxy}};
+    if (check_speed) {
+        req.Configs.DownloadURL = "http://127.0.0.1:" + std::to_string(target->port()) + "/download";
+        req.Configs.DownloadDuration = 1;
+        req.Configs.DownloadThreading = 1;
+        req.Options.Matrices->push_back({"SPEED_AVERAGE", ""});
+    }
+    if (stun_port) {
+        req.Configs.STUNURL = "udp://127.0.0.1:" + std::to_string(stun_port);
+        req.Options.Matrices->push_back({"UDP_TYPE", ""});
+    }
     req.Challenge = *core::sign_request(kToken, req);
-    auto conn = service::ws_dial("ws://127.0.0.1:" + std::to_string(server.port()) + "/miaospeed", 5s);
+    auto conn = service::ws_dial("ws://127.0.0.1:" + std::to_string(port) + "/miaospeed", 5s);
     ASSERT_TRUE(conn.conn) << conn.error;
     auto c = run_session(*conn.conn, req);
-    server.stop();
-    ::kill(pid, SIGTERM);
-    ::waitpid(pid, nullptr, 0);
-    std::filesystem::remove_all(dir);
+    server.reset();
 
-    ASSERT_TRUE(c.error.empty()) << c.error;
-    ASSERT_TRUE(c.result.has_value());
+    ASSERT_TRUE(c.error.empty()) << c.error << "\n" << mihomo.log_text();
+    ASSERT_TRUE(c.result.has_value()) << mihomo.log_text();
     const auto& res = c.result->Result->Results;
     ASSERT_EQ(res.size(), 1u);
     EXPECT_EQ(res[0].Proxy.Name, "vm1");
-    EXPECT_EQ(res[0].Proxy.Address, "127.0.0.1:" + std::to_string(vport));
-    EXPECT_EQ(res[0].Proxy.Type, "Vmess");  // interfaces.Vmess
-    ASSERT_TRUE(res[0].Matrices.has_value());
-    EXPECT_EQ((*res[0].Matrices)[1].Payload, R"({"Values":[204,204]})");
+    EXPECT_EQ(res[0].Proxy.Address, "127.0.0.1:" + vport);
+    EXPECT_EQ(res[0].Proxy.Type, expected_type);
+    ASSERT_TRUE(res[0].Matrices.has_value()) << mihomo.log_text();
+    ASSERT_EQ(res[0].Matrices->size(), req.Options.Matrices->size()) << mihomo.log_text();
+    ASSERT_EQ((*res[0].Matrices)[0].Type, "TEST_PING_RTT");
+    const auto rtt = json::parse((*res[0].Matrices)[0].Payload);
+    ASSERT_TRUE(rtt.field("Value")) << mihomo.log_text();
+    EXPECT_GT(rtt.field("Value")->as_int64(), 0) << mihomo.log_text();
+    EXPECT_EQ((*res[0].Matrices)[1].Payload, R"({"Values":[204,204]})") << mihomo.log_text();
+    if (check_speed) {
+        const auto& speed = (*res[0].Matrices)[2];
+        ASSERT_EQ(speed.Type, "SPEED_AVERAGE");
+        const auto payload = json::parse(speed.Payload);
+        ASSERT_TRUE(payload.field("Value"));
+        const auto bytes = payload.field("Value")->as_uint64();
+        EXPECT_GT(bytes, 0u) << mihomo.log_text();
+        EXPECT_LE(bytes, kDownloadBytes);
+    }
+    if (stun_port) {
+        const auto& udp = res[0].Matrices->back();
+        ASSERT_EQ(udp.Type, "UDP_TYPE");
+        EXPECT_EQ(udp.Payload, R"({"Value":"FullCone"})") << mihomo.log_text();
+    }
 }
+
+static void check_v2ray_session(const std::string& type, const std::string& expected_type) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const std::string uuid = "2b0c2e3a-8c4e-4c1d-9d3e-111111111111";
+    const bool vmess = type == "vmess";
+    const auto vport = std::to_string(interop::free_port());
+    const auto listener = "{name: in, type: " + type + ", listen: 127.0.0.1, port: " + vport +
+        ", users: [{username: u1, uuid: " + uuid + (vmess ? ", alterId: 0}]}" : "}], allow-insecure: true}");
+    const auto proxy = "{name: vm1, type: " + type + ", server: 127.0.0.1, port: " + vport +
+        ", uuid: " + uuid + (vmess ? ", alterId: 0, cipher: auto" : "") + ", udp: true}";
+    check_mihomo_session(listener, proxy, vport, expected_type, false);
+}
+
+TEST_F(E2E, VmessAgainstMihomoServer) { check_v2ray_session("vmess", "Vmess"); }
+TEST_F(E2E, VlessAgainstMihomoServer) { check_v2ray_session("vless", "Vless"); }
+TEST_F(E2E, VlessVisionRealityAgainstMihomoServer) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    interop::VlessTlsCase tls(interop::VlessMode::VisionReality);
+    ASSERT_TRUE(tls.target.ready()) << tls.target.log_text();
+    check_mihomo_session(tls.listener, tls.proxy, tls.port, "Vless", true);
+}
+
+#ifdef MIAOSPEED_HAVE_QUIC
+TEST_F(E2E, Hysteria2AgainstMihomoServer) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    testsupport::StunServer stun;
+    interop::QuicCase test(interop::QuicMode::Hysteria2);
+    // A ports-only profile must also report the endpoint in signed results.
+    auto node = YAML::Load(test.proxy);
+    node.remove("port");
+    node["ports"] = test.port;
+    check_mihomo_session(test.listener, YAML::Dump(node), test.port, "Hysteria2", true, stun.port());
+}
+
+TEST_F(E2E, TuicAgainstMihomoServer) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    interop::QuicCase test(interop::QuicMode::TuicV5Native);
+    check_mihomo_session(test.listener, test.proxy, test.port, "Tuic", true);
+}
+
+TEST_F(E2E, TuicUdpOverStreamAgainstMihomoServer) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    testsupport::StunServer stun;
+    interop::QuicCase test(interop::QuicMode::TuicV4Native);
+    auto node = YAML::Load(test.proxy);
+    node["udp-over-stream"] = true;
+    node["udp-over-stream-version"] = 2;
+    // Even a STUN request is too large for this v4 native relay limit.
+    node["max-udp-relay-packet-size"] = 1;
+    check_mihomo_session(test.listener, YAML::Dump(node), test.port, "Tuic", false, stun.port());
+}
+#endif

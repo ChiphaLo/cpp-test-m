@@ -1,5 +1,6 @@
 #include "proxy/minitls.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -7,6 +8,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 
@@ -142,6 +144,7 @@ public:
     }
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        if (!n) return 0;
         while (plain_pos_ >= plain_.size()) {
             plain_.clear();
             plain_pos_ = 0;
@@ -185,7 +188,11 @@ public:
     std::string negotiated_alpn() const override { return alpn_; }
     net::Stream& inner() override { return *inner_; }
     std::string take_unconsumed() override {
-        std::string o = std::move(raw_);
+        // Vision may switch to the inner stream partway through a read.
+        Bytes o = plain_.substr(plain_pos_);
+        o += raw_;
+        plain_.clear();
+        plain_pos_ = 0;
         raw_.clear();
         return o;
     }
@@ -194,7 +201,7 @@ public:
 private:
     // ---------------------------------------------------------- handshake
     void send_client_hello(Deadline dl) {
-        random_ = crypto::random_bytes(32);
+        const Bytes random = crypto::random_bytes(32);
         kp_ = crypto::x25519_generate();
         const unsigned gidx = static_cast<unsigned char>(crypto::random_bytes(1)[0]) % 16;
         const unsigned grease = 0x0a0a + 0x1010 * gidx;
@@ -226,7 +233,10 @@ private:
         exts.push_back(ext(0x0023, {}));                   // session_ticket
         if (!opt_.alpn.empty()) {
             Bytes a;
-            for (const auto& p : opt_.alpn) a += vec8(p);
+            for (const auto& p : opt_.alpn) {
+                if (p.empty() || p.size() > 255) fail("tls: invalid ALPN length");
+                a += vec8(p);
+            }
             exts.push_back(ext(0x0010, vec16(a)));
         }
         {
@@ -261,12 +271,6 @@ private:
             u16put(sv, 0x0303);
             exts.push_back(ext(0x002b, vec8(sv)));         // supported_versions
         }
-        if (b) {
-            Bytes cc;
-            u16put(cc, 0x0002);  // brotli
-            exts.push_back(ext(0x001b, vec8(cc)));         // compress_certificate
-        }
-
         Bytes all;
         if (b) all += ext(grease, {});
         for (auto& e : exts) all += e;
@@ -274,13 +278,14 @@ private:
 
         Bytes body;
         u16put(body, 0x0303);
-        body += random_;
+        body += random;
         const std::size_t sid_off = 4 + body.size() + 1;  // offset of session ID in the handshake message
         body += vec8(Bytes(32, '\0'));
         body += vec16(suites);
         body += vec8(Bytes(1, '\0'));  // null compression
         // Padding (RFC 7685) to make the hello at least 512 bytes, like browsers.
         std::size_t hello_len = 4 + body.size() + 2 + all.size();
+        if (hello_len > 16384) fail("tls: ClientHello too large for one record");
         if (b && hello_len < 512) {
             std::size_t pad = 512 - hello_len;
             pad = pad >= 4 ? pad - 4 : 0;
@@ -293,9 +298,9 @@ private:
         u24put(msg, body.size());
         msg += body;
 
-        Bytes sid = opt_.session_id ? opt_.session_id(msg, random_, kp_.priv, kp_.pub) : crypto::random_bytes(32);
-        if (sid.size() != 32) fail("tls: session id must be 32 bytes");
-        std::memcpy(msg.data() + sid_off, sid.data(), 32);
+        session_id_ = opt_.session_id ? opt_.session_id(msg, random, kp_.priv, kp_.pub) : crypto::random_bytes(32);
+        if (session_id_.size() != 32) fail("tls: session id must be 32 bytes");
+        std::memcpy(msg.data() + sid_off, session_id_.data(), 32);
 
         transcript_ += msg;
         Bytes rec;
@@ -317,6 +322,7 @@ private:
                 const std::size_t len = (std::size_t(static_cast<unsigned char>(hs_buf_[1])) << 16) |
                                         (std::size_t(static_cast<unsigned char>(hs_buf_[2])) << 8) |
                                         static_cast<unsigned char>(hs_buf_[3]);
+                if (len > 1024 * 1024) fail("tls: handshake message too large");
                 if (hs_buf_.size() >= 4 + len) {
                     Bytes m = hs_buf_.substr(0, 4 + len);
                     hs_buf_.erase(0, 4 + len);
@@ -337,28 +343,33 @@ private:
         Bytes msg = next_handshake_message(dl);
         if (static_cast<unsigned char>(msg[0]) != 2) fail("tls: expected ServerHello");
         Reader r(std::string_view(msg).substr(4));
-        r.u16();
+        if (r.u16() != 0x0303) fail("tls: bad ServerHello legacy version");
         server_random_ = Bytes(r.bytes(32));
         static const char kHrr[] = "\xCF\x21\xAD\x74\xE5\x9A\x61\x11\xBE\x1D\x8C\x02\x1E\x65\xB8\x91\xC2\xA2\x11\x16\x7A\xBB\x8C\x5E\x07\x9E\x09\xE2\xC8\xA8\x33\x9C";
         if (server_random_ == Bytes(kHrr, 32)) fail("tls: HelloRetryRequest is not supported");
-        r.bytes(r.u8());  // session id echo
+        if (r.bytes(r.u8()) != session_id_) fail("tls: invalid ServerHello session id echo");
         const unsigned suite = r.u16();
-        r.u8();
+        if (r.u8() != 0) fail("tls: unsupported compression method");
         Bytes server_pub;
-        unsigned version = 0x0303;
+        unsigned version = 0;
         if (!r.empty()) {
             Reader e(r.bytes(r.u16()));
             while (!e.empty()) {
                 const unsigned t = e.u16();
                 Reader v(e.bytes(e.u16()));
-                if (t == 0x002b) version = v.u16();
-                else if (t == 0x0033) {
+                if (t == 0x002b) {
+                    if (version || v.left() != 2) fail("tls: invalid supported_versions");
+                    version = v.u16();
+                } else if (t == 0x0033) {
+                    if (!server_pub.empty()) fail("tls: duplicate key_share");
                     const unsigned group = v.u16();
                     if (group != 0x001d) fail("tls: server chose an unsupported key exchange group");
                     server_pub = Bytes(v.bytes(v.u16()));
+                    if (!v.empty() || server_pub.size() != 32) fail("tls: invalid key_share");
                 }
             }
         }
+        if (!r.empty() || !hs_buf_.empty()) fail("tls: trailing ServerHello data");
         if (version != 0x0304) fail("tls: server does not speak TLS 1.3");
         for (const auto& s : kSuites)
             if (s.id == suite) suite_ = &s;
@@ -382,10 +393,14 @@ private:
 
     void read_encrypted_handshake(Deadline dl) {
         std::vector<Bytes> chain;
-        bool got_cert = false;
-        for (;;) {
+        // No PSK or client authentication: the full TLS 1.3 server flight
+        // must include CertificateVerify, regardless of how trust is set.
+        for (unsigned expected : {8u, 11u, 15u, 20u}) {
             Bytes msg = next_handshake_message(dl);
             const unsigned type = static_cast<unsigned char>(msg[0]);
+            if (type == 13) fail("tls: client certificates are not supported");
+            if (type == 25) fail("tls: compressed certificates are not supported");
+            if (type != expected) fail("tls: unexpected handshake message " + std::to_string(type));
             Reader r(std::string_view(msg).substr(4));
             if (type == 8) {  // EncryptedExtensions
                 Reader e(r.bytes(r.u16()));
@@ -393,43 +408,39 @@ private:
                     const unsigned t = e.u16();
                     Reader v(e.bytes(e.u16()));
                     if (t == 0x0010) {
-                        v.u16();
+                        const unsigned n = v.u16();
+                        if (n != v.left() || !alpn_.empty()) fail("tls: malformed ALPN");
                         alpn_ = Bytes(v.bytes(v.u8()));
+                        if (!v.empty() || std::find(opt_.alpn.begin(), opt_.alpn.end(), alpn_) == opt_.alpn.end())
+                            fail("tls: invalid ALPN selection");
                     }
                 }
-                transcript_ += msg;
             } else if (type == 11) {  // Certificate
-                r.bytes(r.u8());
+                if (r.u8() != 0) fail("tls: unexpected certificate request context");
                 Reader list(r.bytes(r.u24()));
                 while (!list.empty()) {
-                    chain.emplace_back(list.bytes(list.u24()));
+                    const auto cert = list.bytes(list.u24());
+                    if (cert.empty() || chain.size() >= 64) fail("tls: invalid certificate list");
+                    chain.emplace_back(cert);
                     list.bytes(list.u16());
                 }
-                transcript_ += msg;
-                got_cert = true;
-                cert_decision_ = check_chain(chain);
-            } else if (type == 25) {  // CompressedCertificate
-                fail("tls: compressed certificates are not supported");
+                check_chain(chain);
             } else if (type == 15) {  // CertificateVerify
-                if (!got_cert) fail("tls: CertificateVerify without Certificate");
                 const unsigned scheme = r.u16();
                 const std::string_view sig = r.bytes(r.u16());
-                if (cert_decision_ == 0) verify_signature(chain.front(), scheme, sig);
-                transcript_ += msg;
+                verify_signature(chain.front(), scheme, sig);
             } else if (type == 20) {  // Finished
                 const char* md = suite_->md;
                 const Bytes fk = hkdf_label(md, s_hs_, "finished", {}, suite_->hash_len);
                 const Bytes expect = crypto::hmac(md, fk, hash_of(md, transcript_));
-                if (Bytes(r.bytes(r.left())) != expect) fail("tls: bad server Finished");
-                transcript_ += msg;
-                break;
-            } else if (type == 13) {
-                fail("tls: client certificates are not supported");
-            } else {
-                fail("tls: unexpected handshake message " + std::to_string(type));
+                if (expect.size() != suite_->hash_len || r.left() != expect.size() ||
+                    CRYPTO_memcmp(r.bytes(expect.size()).data(), expect.data(), expect.size()) != 0)
+                    fail("tls: bad server Finished");
+                if (!hs_buf_.empty()) fail("tls: trailing handshake data after Finished");
             }
+            if (!r.empty()) fail("tls: trailing data in handshake message");
+            transcript_ += msg;
         }
-        if (!got_cert) fail("tls: server sent no certificate");
         const char* md = suite_->md;
         const Bytes th = hash_of(md, transcript_);
         const Bytes derived = hkdf_label(md, hs_secret_, "derived", hash_of(md, {}), suite_->hash_len);
@@ -449,13 +460,9 @@ private:
         set_write_keys(c_ap_);
     }
 
-    int check_chain(const std::vector<Bytes>& chain) {
+    void check_chain(const std::vector<Bytes>& chain) {
         if (chain.empty()) fail("tls: empty certificate chain");
-        if (opt_.certificate) {
-            int d = opt_.certificate(chain);
-            if (d < 0) fail("tls: certificate rejected");
-            if (d > 0) return 1;
-        }
+        if (opt_.verify_chain) return opt_.verify_chain(chain);
         if (!opt_.pin_sha256.empty()) {
             Bytes want;
             std::string clean;
@@ -463,9 +470,9 @@ private:
                 if (c != ':' && c != ' ') clean.push_back(c);
             if (!crypto::unhex(clean, want) || crypto::sha256(chain.front()) != want)
                 fail("tls: certificate fingerprint mismatch");
-            return 0;
+            return;
         }
-        if (!opt_.verify) return 0;
+        if (!opt_.verify) return;
         X509* leaf = der_to_x509(chain.front());
         STACK_OF(X509)* inter = sk_X509_new_null();
         for (std::size_t i = 1; i < chain.size(); ++i)
@@ -487,7 +494,6 @@ private:
         X509_free(leaf);
         ERR_clear_error();
         if (!ok) fail(std::string("tls: failed to verify certificate: ") + X509_verify_cert_error_string(vr));
-        return 0;
     }
 
     static X509* der_to_x509(const Bytes& der) {
@@ -504,6 +510,11 @@ private:
         if (!leaf) fail("tls: bad certificate");
         EVP_PKEY* key = X509_get_pubkey(leaf);
         X509_free(leaf);
+        if (!key) fail("tls: missing certificate public key");
+        if ((EVP_PKEY_get_id(key) == EVP_PKEY_ED25519) != (scheme == 0x0807)) {
+            EVP_PKEY_free(key);
+            fail("tls: wrong CertificateVerify signature scheme");
+        }
         const EVP_MD* md = nullptr;
         bool pss = false;
         switch (scheme) {
@@ -542,9 +553,10 @@ private:
             const Bytes m = hs_buf_.substr(4, len);
             hs_buf_.erase(0, 4 + len);
             if (type == 24) {  // KeyUpdate
+                if (m.size() != 1 || (m[0] != 0 && m[0] != 1)) fail("tls: invalid KeyUpdate");
                 s_ap_ = hkdf_label(suite_->md, s_ap_, "traffic upd", {}, suite_->hash_len);
                 set_read_keys(s_ap_);
-                if (!m.empty() && m[0] == 1) {
+                if (m[0] == 1) {
                     Bytes ku("\x18\x00\x00\x01\x00", 5);
                     inner_->write_all(seal_record(kHandshake, ku), dl);
                     c_ap_ = hkdf_label(suite_->md, c_ap_, "traffic upd", {}, suite_->hash_len);
@@ -606,17 +618,19 @@ private:
         const Bytes hdr = raw_.substr(0, 5);
         body = raw_.substr(5, len);
         raw_.erase(0, 5 + len);
-        if (!encrypted || type == kCcs) return true;
-        if (type != kAppData) {
-            if (type == kAlert) return true;  // plaintext alert before keys
-            fail("tls: unexpected plaintext record");
+        if (type == kCcs) {
+            if (!s_ap_.empty() || body != "\x01") fail("tls: invalid ChangeCipherSpec");
+            return true;
         }
+        if (!encrypted) return true;
+        if (type != kAppData) fail("tls: unexpected plaintext record");
         Bytes plain;
         if (!rkey_->open(nonce(riv_, rseq_++), body, plain, hdr)) fail("tls: record authentication failed");
         std::size_t end = plain.size();
         while (end > 0 && plain[end - 1] == 0) --end;
         if (end == 0) fail("tls: record without content type");
         type = static_cast<std::uint8_t>(plain[end - 1]);
+        if (type != kAlert && type != kAppData && type != kHandshake) fail("tls: invalid inner content type");
         plain.resize(end - 1);
         body = std::move(plain);
         return true;
@@ -624,7 +638,7 @@ private:
 
     net::StreamPtr inner_;
     MiniTlsOptions opt_;
-    Bytes random_, server_random_;
+    Bytes session_id_, server_random_;
     crypto::KeyPair kp_;
     Bytes transcript_, hs_buf_, raw_;
     const Suite* suite_ = nullptr;
@@ -633,7 +647,6 @@ private:
     Bytes riv_, wiv_;
     std::uint64_t rseq_ = 0, wseq_ = 0;
     bool have_hs_keys_ = false;
-    int cert_decision_ = 0;
     std::string alpn_;
     Bytes plain_;
     std::size_t plain_pos_ = 0;
@@ -656,7 +669,8 @@ bool cert_ed25519_parts(const std::string& der, std::string& pub, std::string& s
     if (EVP_PKEY* k = X509_get0_pubkey(x); k && EVP_PKEY_get_id(k) == EVP_PKEY_ED25519) {
         unsigned char raw[32];
         std::size_t n = sizeof raw;
-        if (EVP_PKEY_get_raw_public_key(k, raw, &n) == 1) {
+        if (p == reinterpret_cast<const unsigned char*>(der.data() + der.size()) &&
+            EVP_PKEY_get_raw_public_key(k, raw, &n) == 1 && n == sizeof raw) {
             pub.assign(reinterpret_cast<char*>(raw), n);
             const ASN1_BIT_STRING* s = nullptr;
             X509_get0_signature(&s, nullptr, x);

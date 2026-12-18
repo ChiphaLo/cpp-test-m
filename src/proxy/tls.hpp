@@ -14,7 +14,6 @@ struct RealityConfig {
     bool enabled = false;
     std::string public_key;  // 32 bytes (decoded from base64url)
     std::string short_id;    // up to 8 bytes (decoded from hex)
-    bool support_x25519mlkem768 = false;
 };
 
 struct EchConfig {
