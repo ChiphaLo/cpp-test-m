@@ -68,6 +68,7 @@ ctest --test-dir build --output-on-failure
 GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
 TrustTunnel 按 mihomo 实现：默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道按 mihomo 的分帧传输。每次拨号和每个 UDP 关联单独建立连接，`max-connections`、`min-streams`、`max-streams` 与 `health-check` 只做解析；mihomo 出站本身也不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
+VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。VMess 的 `tlsmirror-opts` 尚未实现。
 
 | 协议 | 配置 | 开启 `udp: true` 后 |
 | --- | --- | --- |
@@ -243,7 +244,7 @@ Shadowsocks 的 `kcptun` 插件按 mihomo 的 `transport/kcptun` 与 kcp-go 实�
 
 ## Restls
 
-Shadowsocks、Snell 的 `restls` 插件与 AnyTLS 的 `restls-opts` 按 restls-client-go v0.1.9（mihomo 的 `transport/restls`）实现，服务端是 mihomo 入站的 `res-tls`。
+Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS 的 `restls-opts` 按 restls-client-go v0.1.9（mihomo 的 `transport/restls`）实现，服务端是 mihomo 入站的 `res-tls`。
 
 - **握手认证**：密钥为 `blake3.DeriveKey("restls-traffic-key", password)`。`version-hint: tls13` 时会话 ID 前 16 字节是对 ClientHello 各 key share 的带密钥 BLAKE3；`tls12` 时预先生成 X25519、P-256、P-384 三把 ECDHE 密钥，会话 ID 按 11/11/10 字节放三者的 MAC，ClientKeyExchange 使用服务端所选曲线那一把。服务端把对 server random 的 MAC 异或进第一条加密记录（TLS 1.3 的加密握手、TLS 1.2 的 Finished），客户端去掉掩码后才能解密；去掉掩码解不开而原样能解开，说明对端不是 Restls 服务端或密码不对，拨号报 `restls: server authentication failed`（restls-client-go 此时会退化成普通 TLS 继续）。
 - **TLS 1.2**：自带一个 ECDHE 客户端，支持 AES-GCM 与 ChaCha20-Poly1305 套件、extended master secret、会话票据消息，校验 ServerKeyExchange 签名；`force-tls12` 只提供 TLS 1.2。TLS 1.2 下若服务端选了 TLS 1.3 会报错。
@@ -255,7 +256,7 @@ Shadowsocks、Snell 的 `restls` 插件与 AnyTLS 的 `restls-opts` 按 restls-c
 
 运行时不需要外部 mihomo 进程，mihomo 支持的代理协议均已原生实现。
 
-插件方面，`restls` 已实现（见上文）。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
+插件方面，`restls` 已实现（见上文）。`jls`（Shadowsocks、Snell 的插件，AnyTLS、Trojan、VMess、VLESS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 
 传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。
 
@@ -292,6 +293,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
 - `tests/interop/test_mihomo_kcptun.cpp` 对 mihomo 带 `kcp-tun` 的 Shadowsocks 监听器测试 kcptun 的默认配置、四种模式、14 种加密、FEC 开关、snappy 开关、smux v2、错误密钥，以及双向丢包时的重传与 FEC 恢复；`tests/unit/test_kcptun.cpp` 用 klauspost/reedsolomon 生成的向量校验 Reed-Solomon 编码。
 - `tests/interop/test_mihomo_restls.cpp` 对 mihomo 带 `res-tls` 的 Shadowsocks、Snell、AnyTLS 监听器测试 Restls：TLS 1.3 与 TLS 1.2（GCM 计数器）两种握手、双方都要求回复的自定义脚本、证书指纹、错误密码与错误指纹，以及与 mihomo 一致的配置错误。
+- `tests/interop/test_mihomo_tls_modes.cpp` 对 mihomo 带 `shadow-tls`、`res-tls`、`jls-config` 的 Trojan、VMess、VLESS 监听器测试三种 TLS 替换（tcp、ws、grpc），以及互斥检查与 Vision 的限制。
 - `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。

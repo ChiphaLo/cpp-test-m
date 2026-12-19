@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "proxy/crypto.hpp"
+#include "proxy/plugins.hpp"
 #include "proxy/protocols.hpp"
 #include "proxy/xhttp.hpp"
 #include "proxy/transport.hpp"
@@ -201,10 +202,9 @@ public:
         id_ = user_id(uuid);
         network_ = lower(o.str("network"));
         if (!known_network(network_)) fail("unsupported network: " + network_);
-        if (o.has("shadow-tls-opts") ||
-            o.has("restls-opts") || o.has("jls-opts") || o.has("tlsmirror-opts"))
-            fail("unsupported TLS mode");
+        if (!o.sub("tlsmirror-opts").str("primary-key").empty()) fail("unsupported TLS mode: TLSMirror");
         tls_ = parse_tls(o, o.str("server"));
+        if (auto e = parse_tls_security(o, tls_, true); !e.empty()) fail(e);
         if (network_ == "xhttp")
             xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_);
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");
@@ -263,6 +263,8 @@ private:
     StreamPtr connect(StreamPtr s, const std::string& dst, V2Command cmd, Deadline dl) const {
         if (!vless_) return vmess_stream(std::move(s), id_, cipher_, dst, cmd, dl);
         auto* tls = dynamic_cast<net::TlsConn*>(s.get());
+        // mihomo's vision.NewConn accepts plain TLS and REALITY only.
+        if (vision_ && tls_.security) fail("failed to use vision, maybe \"tls\" is not enable and \"encryption\" is empty");
         if (vision_ && !tls) fail("VLESS Vision requires a TLS connection");
         auto vl = std::make_unique<VlessStream>(std::move(s), id_, cmd, dst, vision_, dl);
         if (!vision_) return vl;

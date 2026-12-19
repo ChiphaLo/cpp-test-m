@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "proxy/base.hpp"
+#include "proxy/tls.hpp"
 
 namespace ms::proxy {
 
@@ -45,6 +46,21 @@ JlsOptions parse_jls(const Opts& po);
 // mihomo's construction-time check; empty when the options are usable.
 std::string jls_check(const JlsOptions& o);
 StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl);
+
+// vmess.TLSConfig's ShadowTLS / Restls / JLS: one of them replaces the TLS
+// handshake of Trojan, VMess, VLESS and AnyTLS.
+struct TlsSecurity {
+    std::string mode;  // shadow-tls, restls, jls
+    ShadowTlsOptions shadow_tls;
+    RestlsOptions restls;
+    JlsOptions jls;
+};
+// Reads shadow-tls-opts, restls-opts and jls-opts into tls.security (left
+// empty when none is set). `with_reality` adds reality-opts to mihomo's
+// mutual-exclusion check. Returns mihomo's error text, or empty.
+std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality);
+// Runs tls.security's handshake with the dial-time SNI and ALPN.
+StreamPtr tls_security_handshake(StreamPtr s, const TlsConfig& tls, Deadline dl);
 
 struct KcptunOptions {
     std::string key = "it's a secrect";

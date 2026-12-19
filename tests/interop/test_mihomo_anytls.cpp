@@ -77,7 +77,7 @@ TEST(MihomoAnyTls, SecurityModesAreExclusive) {
     std::string err;
     auto ob = ms::proxy::make_outbound(
         YAML::Load("{name: a, type: anytls, server: 127.0.0.1, port: 1, password: p,"
-                   " shadow-tls-opts: {password: x, version: 3}, jls-opts: {password: y}}"),
+                   " shadow-tls-opts: {password: x, version: 3}, jls-opts: {username: u, password: y}}"),
         err);
     EXPECT_FALSE(ob);
     EXPECT_NE(err.find("mutually exclusive"), std::string::npos) << err;

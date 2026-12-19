@@ -3,6 +3,7 @@
 // REALITY and ECH.
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,10 @@ struct EchConfig {
     std::string query_server_name;  // HTTPS record to read when config_list is empty
 };
 
+// mihomo's TLS replacements (shadow-tls-opts, restls-opts, jls-opts),
+// defined in plugins.hpp.
+struct TlsSecurity;
+
 struct TlsConfig {
     bool enabled = false;
     std::string sni;
@@ -34,6 +39,9 @@ struct TlsConfig {
     EchConfig ech;
     bool record_at_a_time = false;   // set by Vision
     bool tls13_only = false;         // MinVersion: TLS 1.3
+    // When set, tls_handshake runs that protocol instead of plain TLS,
+    // with this config's SNI, ALPN and certificate options.
+    std::shared_ptr<const TlsSecurity> security;
 };
 
 // Reads the common TLS fields of a proxy map. `sni_key` is the option that

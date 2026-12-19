@@ -375,11 +375,7 @@ public:
 
     // Client.createOutboundTLSConnection plus Session.OpenStream.
     std::unique_ptr<AnyTlsStream> open(Deadline dl) {
-        StreamPtr s = dial_server(server, port, dl, opts);
-        if (security == "shadow-tls") s = shadow_tls_client(std::move(s), shadow_tls, dl);
-        else if (security == "restls") s = restls_client(std::move(s), restls, dl);
-        else if (security == "jls") s = jls_client(std::move(s), jls, dl);
-        else s = tls_handshake(std::move(s), tls, dl);
+        StreamPtr s = tls_handshake(dial_server(server, port, dl, opts), tls, dl);
 
         const auto padding = scheme->get();
         std::string auth = crypto::sha256(password);
@@ -406,11 +402,8 @@ public:
     }
 
     Opts opts;
-    std::string password, client_metadata, security;
+    std::string password, client_metadata;
     TlsConfig tls;
-    ShadowTlsOptions shadow_tls;
-    RestlsOptions restls;
-    JlsOptions jls;
     bool udp = false;
     std::shared_ptr<SharedScheme> scheme = std::make_shared<SharedScheme>();
 };
@@ -428,57 +421,8 @@ OutboundPtr make_anytls(const Opts& o, std::string& err) {
     ob->tls.enabled = true;
     ob->tls.reality = {};  // AnyTLS has no reality-opts
 
-    const std::string cf = o.str("client-fingerprint");
-    std::vector<std::string> modes;
-    const Opts st = o.sub("shadow-tls-opts");
-    if (st.valid() && (!st.str("password").empty() || st.integer("version") != 0)) {
-        int v = static_cast<int>(st.integer("version"));
-        if (v == 0) v = 2;
-        if (v < 1 || v > 3) {
-            err = "shadow-tls version " + std::to_string(v) + " is not supported";
-            return nullptr;
-        }
-        auto& s = ob->shadow_tls;
-        s.password = st.str("password");
-        s.version = v;
-        s.host = ob->tls.sni;
-        s.fingerprint = ob->tls.fingerprint;
-        s.certificate = ob->tls.certificate;
-        s.private_key = ob->tls.private_key;
-        s.client_fingerprint = cf;
-        s.skip_verify = ob->tls.skip_verify;
-        if (!ob->tls.alpn.empty()) s.alpn = ob->tls.alpn;
-        modes.push_back("ShadowTLS");
-        ob->security = "shadow-tls";
-    }
-    const Opts rs = o.sub("restls-opts");
-    if (rs.valid() && (!rs.str("password").empty() || !rs.str("version-hint").empty() ||
-                       !rs.str("restls-script").empty())) {
-        ob->restls = parse_restls(rs, cf);
-        // vmess.StreamTLSConn: the outer TLS options apply to Restls.
-        ob->restls.host = ob->tls.sni;
-        ob->restls.skip_verify = ob->tls.skip_verify;
-        ob->restls.fingerprint = ob->tls.fingerprint;
-        ob->restls.name_cert_verify = o.str("name-cert-verify");
-        ob->restls.alpn = ob->tls.alpn;
-        if (const auto e = restls_check(ob->restls); !e.empty()) {
-            err = e;
-            return nullptr;
-        }
-        modes.push_back("Restls");
-        ob->security = "restls";
-    }
-    const Opts js = o.sub("jls-opts");
-    if (js.valid() && (!js.str("password").empty() || !js.str("username").empty())) {
-        ob->jls = parse_jls(js);
-        ob->jls.host = ob->tls.sni;
-        ob->jls.alpn = ob->tls.alpn;
-        modes.push_back("JLS");
-        ob->security = "jls";
-    }
-    if (modes.size() > 1) {
-        err = "security modes are mutually exclusive: ";
-        for (std::size_t i = 0; i < modes.size(); ++i) err += (i ? ", " : "") + modes[i];
+    if (auto e = parse_tls_security(o, ob->tls, false); !e.empty()) {
+        err = e;
         return nullptr;
     }
     return ob;

@@ -558,6 +558,77 @@ KcptunOptions parse_kcptun(const Opts& po) {
     return o;
 }
 
+std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality) {
+    auto sec = std::make_shared<TlsSecurity>();
+    const std::string cf = o.str("client-fingerprint");
+    std::vector<std::string> modes;
+    const Opts st = o.sub("shadow-tls-opts");
+    if (st.valid() && (!st.str("password").empty() || st.integer("version") != 0)) {
+        int v = static_cast<int>(st.integer("version"));
+        if (v == 0) v = 2;
+        if (v < 1 || v > 3) return "shadow-tls version " + std::to_string(v) + " is not supported";
+        sec->shadow_tls.password = st.str("password");
+        sec->shadow_tls.version = v;
+        sec->shadow_tls.client_fingerprint = cf;
+        modes.push_back("ShadowTLS");
+        sec->mode = "shadow-tls";
+    }
+    const Opts rs = o.sub("restls-opts");
+    if (rs.valid() &&
+        (!rs.str("password").empty() || !rs.str("version-hint").empty() || !rs.str("restls-script").empty())) {
+        sec->restls = parse_restls(rs, cf);
+        sec->restls.host = tls.sni;
+        sec->restls.fingerprint = tls.fingerprint;
+        sec->restls.name_cert_verify = o.str("name-cert-verify");
+        if (const auto e = restls_check(sec->restls); !e.empty()) return e;
+        modes.push_back("Restls");
+        sec->mode = "restls";
+    }
+    const Opts js = o.sub("jls-opts");
+    if (js.valid() && (!js.str("password").empty() || !js.str("username").empty())) {
+        sec->jls = parse_jls(js);
+        sec->jls.host = tls.sni;
+        if (sec->jls.username.empty()) return "jls: username is required";
+        if (sec->jls.password.empty()) return "jls: password is required";
+        modes.push_back("JLS");
+        sec->mode = "jls";
+    }
+    if (with_reality && tls.reality.enabled) modes.push_back("REALITY");
+    if (modes.size() > 1) {
+        std::string err = "security modes are mutually exclusive: ";
+        for (std::size_t i = 0; i < modes.size(); ++i) err += (i ? ", " : "") + modes[i];
+        return err;
+    }
+    if (!sec->mode.empty()) tls.security = std::move(sec);
+    return {};
+}
+
+StreamPtr tls_security_handshake(StreamPtr s, const TlsConfig& tls, Deadline dl) {
+    const TlsSecurity& sec = *tls.security;
+    if (sec.mode == "shadow-tls") {
+        ShadowTlsOptions o = sec.shadow_tls;
+        o.host = tls.sni;
+        o.fingerprint = tls.fingerprint;
+        o.certificate = tls.certificate;
+        o.private_key = tls.private_key;
+        o.skip_verify = tls.skip_verify;
+        if (!tls.alpn.empty()) o.alpn = tls.alpn;
+        return shadow_tls_client(std::move(s), o, dl);
+    }
+    if (sec.mode == "restls") {
+        RestlsOptions o = sec.restls;
+        o.host = tls.sni;
+        o.alpn = tls.alpn;
+        o.skip_verify = tls.skip_verify;
+        o.fingerprint = tls.fingerprint;
+        return restls_client(std::move(s), o, dl);
+    }
+    JlsOptions o = sec.jls;
+    o.host = tls.sni;
+    o.alpn = tls.alpn;
+    return jls_client(std::move(s), o, dl);
+}
+
 std::string jls_check(const JlsOptions& o) {
     if (o.host.empty()) return "jls: server name is required";
     if (o.username.empty()) return "jls: username is required";

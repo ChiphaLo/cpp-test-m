@@ -6,6 +6,7 @@
 #include "net/url.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/protocols.hpp"
+#include "proxy/plugins.hpp"
 #include "proxy/tls.hpp"
 #include "proxy/transport.hpp"
 
@@ -288,6 +289,10 @@ OutboundPtr make_trojan(const Opts& o, std::string& err) {
         if (ob->network == "ws") ob->tls.alpn = {"http/1.1"};
         else if (ob->network == "grpc") ob->tls.alpn = {"h2"};
         else ob->tls.alpn = {"h2", "http/1.1"};
+    }
+    if (auto e = parse_tls_security(o, ob->tls, true); !e.empty()) {
+        err = e;
+        return nullptr;
     }
     ob->udp = o.boolean("udp");
     const Opts ss = o.sub("ss-opts");

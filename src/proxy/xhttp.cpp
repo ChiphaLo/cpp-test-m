@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "proxy/crypto.hpp"
+#include "proxy/plugins.hpp"
 #include "proxy/encoding.hpp"
 #ifdef MIAOSPEED_HAVE_QUIC
 #include "proxy/xhttp_h3.hpp"
@@ -1487,8 +1488,8 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
         const std::string dserver = mo.str("server");
         TlsConfig dtls = parse_tls(mo, dserver);
         if (!dtls.enabled && dtls.reality.enabled) fail("xhttp download-settings: REALITY requires TLS");
-        for (const char* mode : {"shadow-tls-opts", "restls-opts", "jls-opts"})
-            if (mo.has(mode)) fail(std::string("xhttp download-settings: ") + mode + " is not supported");
+        // download-settings may override the TLS modes of the main config.
+        if (auto e = parse_tls_security(mo, dtls, true); !e.empty()) fail(e);
         Config dc = p.upload;
         if (d.has("path")) dc.path = d.str("path");
         if (d.has("headers")) {

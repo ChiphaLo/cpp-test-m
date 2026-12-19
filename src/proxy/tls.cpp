@@ -15,6 +15,7 @@
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
 #include "proxy/minitls.hpp"
+#include "proxy/plugins.hpp"
 
 namespace ms::proxy {
 
@@ -176,6 +177,7 @@ StreamPtr ech_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
 }  // namespace
 
 StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
+    if (cfg.security) return tls_security_handshake(std::move(s), cfg, dl);
     if (cfg.reality.enabled) return reality_handshake(std::move(s), cfg, dl);
     if (cfg.ech.enabled) return ech_handshake(std::move(s), cfg, dl);
     net::TlsOptions o;
