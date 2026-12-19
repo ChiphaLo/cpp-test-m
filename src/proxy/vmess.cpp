@@ -18,6 +18,7 @@ namespace {
 
 constexpr char kChunkStream = 1;
 constexpr char kChunkMasking = 4;
+constexpr char kGlobalPadding = 8;
 enum class Security : unsigned char { Aes = 3, ChaCha = 4, None = 5 };
 
 Security security_for(const std::string& cipher) {
@@ -59,7 +60,7 @@ struct Secrets {
 };
 
 std::string request_header(const std::string& uuid, const std::string& address, Security security, V2Command command,
-                           const Secrets& request, char marker) {
+                           const Secrets& request, char marker, bool global_padding) {
     const auto key = crypto::md5(uuid + "c48619fe-8f02-49e0-b9e9-edf763e17e21");
     std::string auth;
     put_be64(auth, static_cast<std::uint64_t>(std::time(nullptr)));
@@ -72,7 +73,7 @@ std::string request_header(const std::string& uuid, const std::string& address, 
     // With cipher none only the traditional UDP command has a VMess
     // length field. Mux carries its own framing, just like TCP payloads.
     header += security == Security::None ? (command == V2Command::Udp ? kChunkStream : 0)
-                                         : (kChunkStream | kChunkMasking);
+                                         : (kChunkStream | kChunkMasking | (global_padding ? kGlobalPadding : 0));
     header += static_cast<char>((padding.size() << 4) | static_cast<unsigned char>(security));
     header += '\0';  // reserved
     header += static_cast<char>(command);
@@ -113,7 +114,8 @@ void read_response(net::Stream& s, const Secrets& response, char marker, std::st
 // counter occupy the first two bytes of each AEAD nonce.
 class Chunks {
 public:
-    Chunks(Security security, const Secrets& secrets) : iv_(secrets.iv) {
+    Chunks(Security security, const Secrets& secrets, bool global_padding)
+        : iv_(secrets.iv), global_padding_(global_padding && security != Security::None) {
         if (security == Security::Aes) {
             aead_ = crypto::make_aead("aes-128-gcm", secrets.key);
         } else if (security == Security::ChaCha) {
@@ -128,18 +130,23 @@ public:
             put_be16(out, static_cast<std::uint16_t>(plain.size()));
             out += plain;
         } else {
-            put_be16(out, static_cast<std::uint16_t>(plain.size() + aead_->overhead()) ^ mask());
+            const auto padding = padding_size();
+            put_be16(out, static_cast<std::uint16_t>(plain.size() + aead_->overhead() + padding) ^ mask_word());
             out += aead_->seal(next_nonce(), plain);
+            if (padding) out += crypto::random_bytes(padding);
         }
         return out;
     }
 
     std::string read(net::Stream& s, std::uint16_t length, Deadline dl) {
-        const std::size_t n = length ^ mask();
-        if (aead_ && n < aead_->overhead()) fail("vmess: short encrypted chunk");
-        std::string wire(n, '\0');
+        const auto padding = padding_size();
+        const std::size_t n = aead_ ? (length ^ mask_word()) : length;
+        if (aead_ && n < padding + aead_->overhead()) fail("vmess: short encrypted chunk");
+        std::string wire(n - padding, '\0');
         s.read_exact(wire.data(), wire.size(), dl);
         if (!aead_) return wire;
+        char discard[63];
+        if (padding) s.read_exact(discard, padding, dl);
         // open() may fill its output before tag verification. Never use the
         // caller's read buffer or the stream's plaintext cache as its output.
         std::string plain;
@@ -148,10 +155,13 @@ public:
     }
 
 private:
-    std::uint16_t mask() {
-        if (!aead_) return 0;
+    std::size_t padding_size() { return global_padding_ ? mask_word() % 64 : 0; }
+
+    // When global padding is on, each frame draws the padding length and
+    // the mask (in that order) from the same SHAKE128 stream.
+    std::uint16_t mask_word() {
         if (counter_ > 0xffff) fail("vmess: chunk nonce exhausted");
-        const auto offset = counter_ * 2;
+        const auto offset = mask_offset_;
         if (offset == masks_.size()) {
             // OpenSSL 3.0 only supports a single XOF squeeze. Grow the
             // SHAKE128 prefix geometrically, bounded by the nonce space.
@@ -163,6 +173,7 @@ private:
                 fail("vmess: SHAKE128 failed");
             masks_ = std::move(prefix);
         }
+        mask_offset_ += 2;
         return be16(masks_.data() + offset);
     }
 
@@ -176,16 +187,18 @@ private:
     crypto::AeadPtr aead_;
     std::string iv_, masks_;
     std::uint32_t counter_ = 0;
+    std::size_t mask_offset_ = 0;
+    bool global_padding_;
 };
 
 class VmessStream final : public EarlyStream {
 public:
     VmessStream(StreamPtr inner, const std::string& uuid, Security security, const std::string& address,
-                V2Command command, Deadline dl, const Secrets& request)
+                V2Command command, Deadline dl, const Secrets& request, bool global_padding)
         : EarlyStream(std::move(inner)), udp_(command == V2Command::Udp), raw_(!udp_ && security == Security::None),
           first_tcp_chunk_(command == V2Command::Tcp), response_(request.response()), marker_(crypto::random_bytes(1)[0]),
-          tx_(security, request), rx_(security, response_) {
-        inner_->write_all(request_header(uuid, address, security, command, request, marker_), dl);
+          tx_(security, request, global_padding), rx_(security, response_, global_padding) {
+        inner_->write_all(request_header(uuid, address, security, command, request, marker_, global_padding), dl);
     }
 
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
@@ -263,9 +276,9 @@ private:
 }  // namespace
 
 StreamPtr vmess_stream(StreamPtr inner, const std::string& uuid, const std::string& cipher,
-                       const std::string& address, V2Command command, Deadline dl) {
+                       const std::string& address, V2Command command, Deadline dl, bool global_padding) {
     return std::make_unique<VmessStream>(std::move(inner), uuid, security_for(cipher), address, command, dl,
-                                         Secrets{crypto::random_bytes(16), crypto::random_bytes(16)});
+                                         Secrets{crypto::random_bytes(16), crypto::random_bytes(16)}, global_padding);
 }
 
 }  // namespace ms::proxy

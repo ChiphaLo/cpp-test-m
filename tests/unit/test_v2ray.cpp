@@ -19,6 +19,8 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     ASSERT_TRUE(vm) << err;
     EXPECT_EQ(vm->type_name(), "Vmess");
     EXPECT_TRUE(vm->supports_udp());
+    auto padded = node(443, "vmess, uuid: user, global-padding: true", err);
+    ASSERT_TRUE(padded) << err;
     auto vl = node(443, "vless, uuid: user, encryption: none, tls: true", err);
     ASSERT_TRUE(vl) << err;
     EXPECT_EQ(vl->type_name(), "Vless");
@@ -55,7 +57,7 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     EXPECT_EQ(err, "unknown protocol: mplex");
 
     for (auto options : {"vmess", "vless", "vmess, uuid: user, alterId: 1", "vmess, uuid: user, cipher: aes-128-cfb",
-                         "vmess, uuid: user, authenticated-length: true", "vmess, uuid: user, global-padding: true",
+                         "vmess, uuid: user, authenticated-length: true",
                          "vless, uuid: user, flow: xtls-rprx-vision", "vless, uuid: user, encryption: invalid",
                          "vless, uuid: user, network: invalid",
                          "vless, uuid: user, tls: true, ech-opts: {enable: true, config: '!!!'}",

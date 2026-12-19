@@ -60,6 +60,16 @@ TEST(MihomoVmess, Aes128Gcm) {
     run_case({"vmess-aes", kVmessIn + "}", kVmessOut + "aes-128-gcm}", true, 2 * 1024 * 1024});
 }
 
+TEST(MihomoVmess, Aes128GcmGlobalPadding) {
+    run_case({"vmess-aes-padding", kVmessIn + "}", kVmessOut + "aes-128-gcm, global-padding: true}", true,
+              2 * 1024 * 1024});
+}
+
+TEST(MihomoVmess, ChaChaGlobalPadding) {
+    run_case({"vmess-chacha-padding", kVmessIn + "}", kVmessOut + "chacha20-poly1305, global-padding: true}", true,
+              128 * 1024});
+}
+
 TEST(MihomoVmess, XudpDestinations) {
     check_udp_destinations(kVmessIn + "}", kVmessOut + "auto, packet-encoding: xudp}");
 }

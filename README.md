@@ -78,7 +78,7 @@ VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`rest
 
 STUN 映射测试需要切换目标地址。VMess 单目标模式下切换会报错，建议为支持 XUDP 的节点显式开启该模式。
 VMess 加密数据流每个方向最多使用 65536 个分块，达到上限后停止收发该方向的数据，避免重用 nonce。
-VMess 和 VLESS 都支持 `packet-encoding: packetaddr`（也可写作 `packet` 或设置 `packet-addr: true`）：同一个 UDP 关联可以收发多个 IP 目标，域名不能直接写入 packetaddr 帧。两者仍支持 XUDP。旧版 VMess、`global-padding` 和 `authenticated-length` 尚不支持。`smux` 见下文 sing-mux 一节。
+VMess 和 VLESS 都支持 `packet-encoding: packetaddr`（也可写作 `packet` 或设置 `packet-addr: true`）：同一个 UDP 关联可以收发多个 IP 目标，域名不能直接写入 packetaddr 帧。两者仍支持 XUDP。VMess 的 AES-GCM 和 ChaCha20-Poly1305 流支持 `global-padding`；旧版 VMess 和 `authenticated-length` 尚不支持。`smux` 见下文 sing-mux 一节。
 
 ### VLESS Vision 与 REALITY
 

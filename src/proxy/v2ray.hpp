@@ -18,6 +18,6 @@ inline void check_vmess_packet_size(std::size_t n) {
 // uuid is the 16-byte user ID, address is empty for Mux. With Udp each
 // write_all/read_some corresponds to exactly one datagram.
 StreamPtr vmess_stream(StreamPtr inner, const std::string& uuid, const std::string& cipher,
-                       const std::string& address, V2Command command, Deadline dl);
+                       const std::string& address, V2Command command, Deadline dl, bool global_padding = false);
 
 }  // namespace ms::proxy

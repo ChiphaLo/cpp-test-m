@@ -101,15 +101,15 @@ private:
 // listen_packet() does not know it yet, so defer that step to send_to().
 class VmessPackets final : public net::PacketConn {
 public:
-    VmessPackets(StreamPtr s, std::string id, std::string cipher)
-        : stream_(std::move(s)), id_(std::move(id)), cipher_(std::move(cipher)) {}
+    VmessPackets(StreamPtr s, std::string id, std::string cipher, bool global_padding)
+        : stream_(std::move(s)), id_(std::move(id)), cipher_(std::move(cipher)), global_padding_(global_padding) {}
 
     void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
         if (!stream_) fail("vmess: closed UDP connection");
         if (peer_.host.empty()) {
             check_vmess_packet_size(n);
             const auto dst = address(to.host, to.port);
-            stream_ = vmess_stream(std::move(stream_), id_, cipher_, dst, V2Command::Udp, dl);
+            stream_ = vmess_stream(std::move(stream_), id_, cipher_, dst, V2Command::Udp, dl, global_padding_);
             peer_ = to;
         } else if (to.host != peer_.host || to.port != peer_.port) {
             fail("vmess: multiple UDP destinations require xudp");
@@ -131,6 +131,7 @@ public:
 private:
     StreamPtr stream_;
     std::string id_, cipher_;
+    bool global_padding_;
     net::Endpoint peer_;
 };
 
@@ -312,8 +313,8 @@ public:
             if (!encryption.empty() && encryption != "none") fail("unsupported VLESS encryption");
         } else {
             if (o.has("alterId") && o.str("alterId") != "0") fail("only VMess alterId 0 is supported");
-            if (o.boolean("global-padding") || o.boolean("authenticated-length"))
-                fail("unsupported VMess chunk options");
+            if (o.boolean("authenticated-length")) fail("unsupported VMess chunk option: authenticated-length");
+            global_padding_ = o.boolean("global-padding");
             cipher_ = lower(o.str("cipher", "auto"));
             if (cipher_ == "auto") {
 #if defined(__x86_64__) || defined(__aarch64__) || defined(__s390x__)
@@ -341,12 +342,12 @@ public:
         if (packet_addr_)
             return std::make_unique<PacketAddr>(
                 connect(std::move(s), address(kPacketAddrHost, 443), V2Command::Udp, dl), vless_);
-        return std::make_unique<VmessPackets>(std::move(s), id_, cipher_);
+        return std::make_unique<VmessPackets>(std::move(s), id_, cipher_, global_padding_);
     }
 
 private:
     StreamPtr connect(StreamPtr s, const std::string& dst, V2Command cmd, Deadline dl) const {
-        if (!vless_) return vmess_stream(std::move(s), id_, cipher_, dst, cmd, dl);
+        if (!vless_) return vmess_stream(std::move(s), id_, cipher_, dst, cmd, dl, global_padding_);
         auto* tls = dynamic_cast<net::TlsConn*>(s.get());
         // mihomo's vision.NewConn accepts plain TLS and REALITY only.
         if (vision_ && tls_.security) fail("failed to use vision, maybe \"tls\" is not enable and \"encryption\" is empty");
@@ -356,7 +357,7 @@ private:
         return std::make_unique<VisionStream>(std::move(vl), *tls, id_);
     }
     Opts opts_;
-    bool vless_, udp_, xudp_, packet_addr_, vision_ = false;
+    bool vless_, udp_, xudp_, packet_addr_, vision_ = false, global_padding_ = false;
     std::string id_, network_, cipher_;
     TlsConfig tls_;
 };
