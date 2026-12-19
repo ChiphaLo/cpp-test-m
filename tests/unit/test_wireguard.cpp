@@ -29,7 +29,8 @@ TEST(WireGuardOptions, Basics) {
     EXPECT_EQ(build("ip: 172.16.0.2, ipv6: 'fd01::2', mtu: 1280, persistent-keepalive: 25, udp: true"), "ok");
     EXPECT_TRUE(has(build(""), "missing ip"));
     EXPECT_TRUE(has(build("ip: 10.0.0.2, mtu: 100"), "invalid mtu"));
-    EXPECT_TRUE(has(build("ip: 10.0.0.2, amnezia-wg-option: {jc: 4}"), "amnezia"));
+    EXPECT_EQ(build("ip: 10.0.0.2, amnezia-wg-option: {jc: 4, jmin: 8, jmax: 80}"), "ok");
+    EXPECT_TRUE(has(build("ip: 10.0.0.2, amnezia-wg-option: {jc: 4, jmin: 90, jmax: 80}"), "amnezia-wg-option"));
 }
 
 TEST(WireGuardOptions, Keys) {

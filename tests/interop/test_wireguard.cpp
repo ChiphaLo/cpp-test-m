@@ -261,3 +261,205 @@ TEST(WireGuardInterop, WrongKeyFails) {
     ASSERT_TRUE(ob);
     EXPECT_THROW(ob->dial("10.77.0.1", 7, ms::net::after_ms(3000)), ms::net::NetError);
 }
+
+// ------------------------------------------------------------ AmneziaWG
+// The same server run on amneziawg-go's device_v1 (as mihomo uses it for
+// AmneziaWG v1, v1.5 and v2) with -awg options.
+
+namespace {
+std::vector<std::string> awg_args(std::initializer_list<const char*> kv) {
+    std::vector<std::string> a;
+    for (const char* x : kv) {
+        a.push_back("-awg");
+        a.push_back(x);
+    }
+    return a;
+}
+}  // namespace
+
+TEST(AmneziaWGInterop, V1JunkPaddingAndMagicHeaders) {
+    REQUIRE_WG();
+    WgServer srv(awg_args({"jc=4", "jmin=40", "jmax=70", "s1=15", "s2=18", "h1=1012345", "h2=2012345",
+                           "h3=3012345", "h4=4012345"}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client("amnezia-wg-option: {jc: 4, jmin: 40, jmax: 70, s1: 15, s2: 18, h1: 1012345, "
+                              "h2: 2012345, h3: 3012345, h4: 4012345}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 1000000);
+    udp_echo(*ob, "10.77.0.1");
+    if (::testing::Test::HasFailure()) std::printf("--- server log ---\n%s\n", srv.log_text().c_str());
+}
+
+TEST(AmneziaWGInterop, V15SignaturePacketsAndTransportPadding) {
+    REQUIRE_WG();
+    WgServer srv(awg_args({"jc=2", "jmin=10", "jmax=10", "s1=20", "s2=30", "s3=40", "s4=16", "h1=11111",
+                           "h2=22222", "h3=33333", "h4=44444"}));
+    ASSERT_TRUE(srv.ready());
+    // i1..i5 and j1..j3 are only sent by the client; the server ignores them.
+    auto ob = make(srv.client(
+        "amnezia-wg-option: {jc: 2, jmin: 10, jmax: 10, s1: 20, s2: 30, s3: 40, s4: 16, h1: '11111', "
+        "h2: '22222', h3: '33333', h4: '44444', i1: '<b 0xc0ffee><r 16><t>', i2: '<rc 8><rd 4><c>', "
+        "j1: '<b 0x01><r 4>', itime: 60}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 2000000);
+    udp_echo(*ob, "10.77.0.1", 1200);
+    if (::testing::Test::HasFailure()) std::printf("--- server log ---\n%s\n", srv.log_text().c_str());
+}
+
+TEST(AmneziaWGInterop, V2MagicHeaderRanges) {
+    REQUIRE_WG();
+    WgServer srv(awg_args({"jc=3", "jmin=50", "jmax=100", "s1=24", "s2=32", "s3=12", "s4=8",
+                           "h1=100000-100999", "h2=200000-209999", "h3=300000-300009", "h4=400000-499999"}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client(
+        "ipv6: 'fd77::2/128', amnezia-wg-option: {version: 2, jc: 3, jmin: 50, jmax: 100, s1: 24, s2: 32, s3: 12, "
+        "s4: 8, h1: '100000-100999', h2: '200000-209999', h3: '300000-300009', h4: '400000-499999', "
+        "i1: '<b 0x0102><wt 200><r 32>'}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 2000000);
+    tcp_echo(*ob, "fd77::1", 300000);
+    udp_echo(*ob, "fd77::1");
+    if (::testing::Test::HasFailure()) std::printf("--- server log ---\n%s\n", srv.log_text().c_str());
+}
+
+TEST(AmneziaWGInterop, EmptyOptionsIgnoreReserved) {
+    REQUIRE_WG();
+    // An AmneziaWG device with no obfuscation is plain WireGuard; mihomo
+    // then neither sets nor strips `reserved`.
+    WgServer srv({"-awg-version", "1"});
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client("reserved: [1, 2, 3], amnezia-wg-option: {}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 300000);
+}
+
+TEST(AmneziaWGInterop, MismatchedHeadersFail) {
+    REQUIRE_WG();
+    WgServer srv(awg_args({"s1=15", "s2=18", "h1=1012345", "h2=2012345", "h3=3012345", "h4=4012345"}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client("amnezia-wg-option: {s1: 15, s2: 18, h1: 1012346, h2: 2012345, h3: 3012345, "
+                              "h4: 4012345}"));
+    ASSERT_TRUE(ob);
+    EXPECT_THROW(ob->dial("10.77.0.1", 7, ms::net::after_ms(3000)), ms::net::NetError);
+}
+
+// Version 3: amneziawg-go's v3 device on the server.
+namespace {
+const char* kHpKeyB64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const char* kHpKeyHex = "header_protection_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+std::vector<std::string> v3_args(std::initializer_list<const char*> kv) {
+    auto a = awg_args(kv);
+    a.push_back("-awg-version");
+    a.push_back("3");
+    return a;
+}
+}  // namespace
+
+TEST(AmneziaWGInterop, V3HeaderProtection) {
+    REQUIRE_WG();
+    WgServer srv(v3_args({"jc=3", "jmin=20", "jmax=60", "s1=16", "s2=20", "s3=24", "s4=12", "h1=1000-1999",
+                          "h2=2000-2999", "h3=3000", "h4=4000-49999", kHpKeyHex}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client(std::string("ipv6: 'fd77::2/128', amnezia-wg-option: {version: 3, jc: 3, jmin: 20, "
+                                          "jmax: 60, s1: 16, s2: 20, s3: 24, s4: 12, h1: '1000-1999', "
+                                          "h2: '2000-2999', h3: '3000', h4: '4000-49999', header-protection-key: '") +
+                              kHpKeyB64 + "', i1: '<b 0x1122><t><r 8><rc 6><rd 4><dz 2>', i3: '<b 0xff>'}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 2000000);
+    tcp_echo(*ob, "fd77::1", 200000);
+    udp_echo(*ob, "10.77.0.1", 1200);
+    if (::testing::Test::HasFailure()) std::printf("--- server log ---\n%s\n", srv.log_text().c_str());
+}
+
+TEST(AmneziaWGInterop, V3TrailersPaddingAndTimings) {
+    REQUIRE_WG();
+    WgServer srv(v3_args({"s1=12", "s2=12", "s3=12", "s4=12", "h1=7", "h2=8", "h3=9", "h4=10", "random_trailers=true",
+                          kHpKeyHex}));
+    ASSERT_TRUE(srv.ready());
+    {
+        auto ob = make(srv.client(std::string("amnezia-wg-option: {version: 3, s1: 12, s2: 12, s3: 12, s4: 12, h1: 7, "
+                                              "h2: 8, h3: 9, h4: 10, random-trailers: true, "
+                                              "rekey-timeout: '1-2', keepalive-timeout: '5-8', "
+                                              "max-handshake-attempts: 4, header-protection-key: '") +
+                                  kHpKeyB64 + "'}"));
+        ASSERT_TRUE(ob);
+        tcp_echo(*ob, "10.77.0.1", 1500000);
+        udp_echo(*ob, "10.77.0.1", 300);
+    }
+    {
+        // Content padding instead of trailers in the data packets.
+        auto ob = make(srv.client(std::string("amnezia-wg-option: {version: 3, s1: 12, s2: 12, s3: 12, s4: 12, h1: 7, "
+                                              "h2: 8, h3: 9, h4: 10, random-trailers: true, "
+                                              "content-padding-addition: '16-200', header-protection-key: '") +
+                                  kHpKeyB64 + "'}"));
+        ASSERT_TRUE(ob);
+        tcp_echo(*ob, "10.77.0.1", 1000000);
+    }
+    if (::testing::Test::HasFailure()) std::printf("--- server log ---\n%s\n", srv.log_text().c_str());
+}
+
+TEST(AmneziaWGInterop, V3WithoutHeaderProtection) {
+    REQUIRE_WG();
+    WgServer srv(v3_args({"jc=2", "jmin=30", "jmax=30", "s1=5", "s4=3", "h1=11", "h2=12", "h3=13", "h4=14"}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client("amnezia-wg-option: {version: 3, jc: 2, jmin: 30, jmax: 30, s1: 5, s4: 3, h1: 11, "
+                              "h2: 12, h3: 13, h4: 14}"));
+    ASSERT_TRUE(ob);
+    tcp_echo(*ob, "10.77.0.1", 500000);
+}
+
+TEST(AmneziaWGInterop, V3WrongHeaderKeyFails) {
+    REQUIRE_WG();
+    WgServer srv(v3_args({"s1=12", "s2=12", "s3=12", "s4=12", kHpKeyHex}));
+    ASSERT_TRUE(srv.ready());
+    auto ob = make(srv.client("amnezia-wg-option: {version: 3, s1: 12, s2: 12, s3: 12, s4: 12, "
+                              "header-protection-key: 'HwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=', "
+                              "max-handshake-attempts: 1, rekey-timeout: 1}"));
+    ASSERT_TRUE(ob);
+    EXPECT_THROW(ob->dial("10.77.0.1", 7, ms::net::after_ms(3000)), ms::net::NetError);
+}
+
+TEST(AmneziaWG, ConfigErrors) {
+    const std::string base =
+        "{name: w, type: wireguard, server: 127.0.0.1, port: 51820, ip: 10.77.0.2, "
+        "private-key: 'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=', "
+        "public-key: 'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=', amnezia-wg-option: ";
+    auto err_of = [&](const std::string& opt) {
+        std::string err;
+        auto ob = ms::proxy::make_outbound(YAML::Load(base + opt + "}"), err);
+        return ob ? std::string("<ok>") : err;
+    };
+    auto has = [](const std::string& s, const char* what) { return s.find(what) != std::string::npos; };
+    EXPECT_EQ(err_of("{jc: 4, jmin: 10, jmax: 20, h1: 5, h2: 6, h3: 7, h4: 8}"), "<ok>");
+    EXPECT_TRUE(has(err_of("{jc: -1}"), "JunkPacketCount should be non negative"));
+    EXPECT_TRUE(has(err_of("{jc: 1, jmin: 30, jmax: 20}"), "should be greater than minSize"));
+    EXPECT_TRUE(has(err_of("{jmax: 70000}"), "should be smaller than maxSegmentSize"));
+    EXPECT_TRUE(has(err_of("{h1: 100-200, h2: 150-300}"), "magic headers shouldn't overlap"));
+    EXPECT_TRUE(has(err_of("{h1: 300-200}"), "cannot be greater than max"));
+    EXPECT_TRUE(has(err_of("{h1: abc}"), "invalid h1"));
+    // 148 + 0 == 92 + 56: two messages would have the same size.
+    EXPECT_TRUE(has(err_of("{s2: 56}"), "new sizes should differ"));
+    EXPECT_TRUE(has(err_of("{i2: '<b 0x01>'}"), "junk packet index should be consecutive"));
+    EXPECT_TRUE(has(err_of("{i1: '<x 1>'}"), "invalid tag: x"));
+    EXPECT_TRUE(has(err_of("{i1: '<c><c>'}"), "tag c needs to be unique"));
+    EXPECT_TRUE(has(err_of("{i1: '<r 1001>'}"), "size must be less than 1000"));
+    EXPECT_TRUE(has(err_of("{i1: '<b 12>'}"), "not correct hex"));
+    EXPECT_TRUE(has(err_of("{i1: '<wt 6000>'}"), "timeout must be less than 5000ms"));
+    EXPECT_TRUE(has(err_of("{i1: 'no tags'}"), "empty input"));
+    EXPECT_TRUE(has(err_of("{header-protection-key: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='}"),
+                    "requires version 3"));
+    // Version 3.
+    EXPECT_EQ(err_of("{version: 3, jc: 2, jmin: 5, jmax: 9, h1: 0-1, h2: 2-3, h3: 4, h4: 5-900, i2: '<r 4><d>'}"),
+              "<ok>");
+    EXPECT_TRUE(has(err_of("{version: 3, j1: '<b 0x01>'}"), "not used by version 3"));
+    EXPECT_TRUE(has(err_of("{version: 3, h1: 1-10, h2: 5}"), "headers must not overlap"));
+    EXPECT_TRUE(has(err_of("{version: 3, header-protection-key: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=', "
+                           "s1: 12, s2: 12, s3: 12, s4: 4}"),
+                    "S4 must be at least 12"));
+    EXPECT_TRUE(has(err_of("{version: 3, header-protection-key: 'AAEC'}"), "does not fit"));
+    EXPECT_TRUE(has(err_of("{version: 3, i1: '<c>'}"), "unknown tag <c>"));
+    EXPECT_TRUE(has(err_of("{version: 3, i1: '<b 0x123>'}"), "odd amount of symbols"));
+    EXPECT_TRUE(has(err_of("{version: 3, i1: '<r 4'}"), "missing enclosing >"));
+    EXPECT_TRUE(has(err_of("{version: 3, h1: 1-2-3}"), "wrong format"));
+}

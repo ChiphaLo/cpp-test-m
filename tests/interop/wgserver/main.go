@@ -4,10 +4,13 @@
 // port 53 (echo.test resolves to the tunnel addresses).
 //
 //	wgserver [-mtu 1420] [-psk] [-reserved 1,2,3] [-peer-ip 10.77.0.2]
+//	         [-awg key=value ...] [-awg-version 3]
 //
 // It prints SERVERPUB, CLIENTPRIV, PSK (with -psk) and LISTEN lines, then
 // serves until killed. With -reserved, it drops packets that lack those
-// header bytes and sets them on what it sends, like Cloudflare WARP.
+// header bytes and sets them on what it sends, like Cloudflare WARP. With
+// -awg (amneziawg-go UAPI options such as jc=4 or h1=100-200) or
+// -awg-version, it runs amneziawg-go instead of wireguard-go.
 package main
 
 import (
@@ -90,7 +93,11 @@ func main() {
 	usePSK := flag.Bool("psk", false, "use a preshared key")
 	reserved := flag.String("reserved", "", "three reserved header bytes, e.g. 1,2,3")
 	peerIP := flag.String("peer-ip", "10.77.0.2", "client tunnel IPv4")
+	var awgOpts awgFlags
+	flag.Var(&awgOpts, "awg", "AmneziaWG UAPI option key=value (repeatable)")
+	awgVersion := flag.Int("awg-version", 0, "AmneziaWG version (3 selects the v3 device)")
 	flag.Parse()
+	useAwg := len(awgOpts) > 0 || *awgVersion != 0
 
 	server, client := key(), key()
 	var psk [32]byte
@@ -117,7 +124,16 @@ func main() {
 	if os.Getenv("WG_DEBUG") != "" {
 		level = device.LogLevelVerbose
 	}
-	dev := device.NewDevice(tun, bind, device.NewLogger(level, "wg: "))
+	var dev ipcDevice
+	awgCfg := ""
+	if useAwg {
+		if *reserved != "" {
+			log.Fatal("-reserved does not apply to AmneziaWG")
+		}
+		dev, awgCfg = newAwgDevice(tun, *awgVersion, awgOpts)
+	} else {
+		dev = device.NewDevice(tun, bind, device.NewLogger(level, "wg: "))
+	}
 	// Pick the port here: the bind reports none when asked for port 0.
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -125,8 +141,8 @@ func main() {
 	}
 	port := probe.LocalAddr().(*net.UDPAddr).Port
 	_ = probe.Close()
-	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=%s/32\nallowed_ip=fd77::2/128\n",
-		hex.EncodeToString(server.Bytes()), port, hex.EncodeToString(client.PublicKey().Bytes()), *peerIP)
+	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\n%spublic_key=%s\nallowed_ip=%s/32\nallowed_ip=fd77::2/128\n",
+		hex.EncodeToString(server.Bytes()), port, awgCfg, hex.EncodeToString(client.PublicKey().Bytes()), *peerIP)
 	if *usePSK {
 		cfg += "preshared_key=" + hex.EncodeToString(psk[:]) + "\n"
 	}

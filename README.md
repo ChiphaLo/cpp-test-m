@@ -165,7 +165,15 @@ congestion-controller: cubic
 
 ## WireGuard
 
-WireGuard 在进程内完成 Noise IK 握手和数据加解密，隧道里的 TCP 与 UDP 由内置的 lwIP 用户态协议栈承载，不需要 TUN 设备或 root 权限。支持单个对端或 `peers` 列表（按 `allowed-ips` 最长前缀选对端）、`pre-shared-key`、`reserved`（三个数字或 base64，用于 WARP）、`mtu`（默认 1408）、`persistent-keepalive`、`ip` 与 `ipv6`。设置 `remote-dns-resolve: true` 和 `dns` 时，域名经隧道内的 DNS 服务器解析，否则用本机解析。密钥轮换和 cookie 回应按协议处理。暂不支持 `amnezia-wg-option`，配置了会明确报错。
+WireGuard 在进程内完成 Noise IK 握手和数据加解密，隧道里的 TCP 与 UDP 由内置的 lwIP 用户态协议栈承载，不需要 TUN 设备或 root 权限。支持单个对端或 `peers` 列表（按 `allowed-ips` 最长前缀选对端）、`pre-shared-key`、`reserved`（三个数字或 base64，用于 WARP）、`mtu`（默认 1408）、`persistent-keepalive`、`ip` 与 `ipv6`。设置 `remote-dns-resolve: true` 和 `dns` 时，域名经隧道内的 DNS 服务器解析，否则用本机解析。密钥轮换和 cookie 回应按协议处理。
+
+### AmneziaWG
+
+配置 `amnezia-wg-option` 时按 AmneziaWG 收发，此时 `reserved` 不再写入也不再剥离，与 mihomo 相同。`version` 为 3 时按 amneziawg-go 的 v3 设备实现，其他取值（含省略）按 v1.x/v2 设备实现。
+
+- **v1、v1.5、v2**：握手前发 `jc` 个长度在 `jmin`～`jmax` 之间的随机包；`s1`～`s4` 是加在初始化、响应、cookie 和数据包前面的随机字节；`h1`～`h4` 是四种消息的类型值，可写单个数或 `最小-最大` 范围（发送时在范围内随机取值，接收时按范围识别，值不大于 4 时沿用 WireGuard 原值）。`i1`～`i5` 和 `j1`～`j3` 用标签拼出握手前的特征包，支持 `<b 0x..>`、`<c>`、`<t>`、`<r N>`、`<rc N>`、`<rd N>`、`<wt 毫秒>`；`i` 包首次握手必发，之后每隔 `itime` 秒才再发，其余握手改发 `j` 包。
+- **v3**：`jc`/`jmin`/`jmax`、`s1`～`s4`、`h1`～`h4` 同上（类型范围不限于大于 4，四个范围不能重叠）。`header-protection-key`（base64 的 32 字节）开启头部保护：以每个包填充的前 12 字节为 nonce，用 ChaCha20 加密握手消息整体和数据包的 16 字节头部，此时 `s1`～`s4` 至少为 12。`random-trailers` 在握手包后追加随机尾部、在数据包加密内容里随机填充；`content-padding-addition` 指定数据包加密内容的额外填充范围。`i1`～`i5` 使用 v3 标签（`b`、`t`、`r`、`rc`、`rd`、`d`、`ds`、`dz`），每次握手都发。`rekey-after-time`、`rekey-timeout`、`reject-after-time`、`keepalive-timeout`、`max-handshake-attempts` 可改默认计时；`disable-cookies` 只影响服务端，客户端接受但不起作用。
+- 配置检查与 amneziawg-go 一致：类型值重叠、v1 下四种消息加填充后长度相同、特征包编号不连续、标签写错、开启头部保护时填充不足 12 字节等都在加载时报错。v3 专用项出现在非 v3 配置里，或 `j1`～`j3`、`itime` 出现在 v3 配置里，同样报错（mihomo 会在第一次拨号时由 amneziawg-go 报错）。
 
 ## OpenVPN
 
@@ -262,6 +270,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器（Go crypto/tls 服务端）测试 Trojan、VLESS WebSocket、AnyTLS 上的 ECH，以及服务端不持有密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 3.5 自带的 HPKE 校验本项目的 HPKE 实现。
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
+- `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。

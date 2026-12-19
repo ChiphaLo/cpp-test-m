@@ -59,6 +59,7 @@
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
 | mihomo `adapter/outbound/shadowquic.go`、`transport/shadowquic`、metacubex/jls-quic-go | `src/proxy/shadowquic.cpp`、`quic_jls.{hpp,cpp}`、`quic.cpp` | QUIC v1/v2 内的 JLS TLS 1.3 客户端（跳过伪装证书、校验服务端 Finished）、TCP 命令、数据报与单向流两种 UDP、Brutal 扩展协商、quic-go 的 v2 换密钥标签 |
 | mihomo `adapter/outbound/masque.go`、`transport/masque`、metacubex/connect-ip-go | `src/proxy/masque.cpp`、`netstack.cpp`、`quic.cpp` | 固定 ECDSA 公钥的双向认证、HTTP/3 CONNECT-IP（数据报、路由通告、发送节奏）、HTTP/2 capsule 模式、h3-l4proxy 普通 CONNECT；隧道内 TCP/UDP 走 lwIP |
+| mihomo `adapter/outbound/wireguard.go`、wireguard-go `device`、metacubex/amneziawg-go `device_v1` 与 `device` | `src/proxy/wireguard.cpp`、`netstack.{hpp,cpp}` | Noise IKpsk2 握手、cookie、换钥与保活、多对端按 allowed-ips 选路、reserved；AmneziaWG v1/v1.5/v2 的垃圾包、消息填充、类型范围与 i/j 特征包，v3 的头部保护、随机尾部、内容填充、v3 标签与计时项 |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 | mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
