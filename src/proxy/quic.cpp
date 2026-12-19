@@ -96,6 +96,7 @@ using namespace std::chrono;
 // Leave room for IPv6, UDP and the optional Salamander salt at the minimum
 // IPv6 MTU. Do not require larger PMTUs for the packet protocols.
 constexpr std::size_t kPacket = 1200;
+constexpr std::size_t kProbedPacketLimit = 1452;
 constexpr std::size_t kMaxBuffered = 4 * 1024 * 1024;
 constexpr std::size_t kMaxUni = 65536 + 512;
 constexpr std::size_t kMaxPackets = 128;
@@ -153,6 +154,8 @@ struct Rx {
     bool fin = false, reset = false;
     bool announced = false;  // queued for accept_uni_stream
     bool credited = false;
+    bool managed = false, discarded = false, closed = false;
+    std::uint64_t received = 0, consumed = 0;
 };
 
 class Session final : public QuicSession, public std::enable_shared_from_this<Session> {
@@ -192,17 +195,21 @@ public:
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
         settings.initial_ts = timestamp();
-        settings.no_pmtud = 1;
-        settings.max_tx_udp_payload_size = kPacket;
+        settings.no_pmtud = !options_.path_mtu_discovery;
+        settings.max_tx_udp_payload_size = options_.path_mtu_discovery ? kProbedPacketLimit : kPacket;
+        settings.max_stream_window = options_.max_rx_stream_window;
+        settings.max_window = options_.max_rx_conn_window;
         if (options_.congestion == "bbr") settings.cc_algo = NGTCP2_CC_ALGO_BBR;
         else if (options_.congestion == "reno") settings.cc_algo = NGTCP2_CC_ALGO_RENO;
         else if (options_.congestion != "cubic") fail("quic: unsupported congestion controller");
         ngtcp2_transport_params p;
         ngtcp2_transport_params_default(&p);
-        p.initial_max_streams_uni = 32;
-        p.initial_max_stream_data_uni = kMaxUni;
-        p.initial_max_stream_data_bidi_local = kMaxBuffered;
-        p.initial_max_data = 2 * kMaxBuffered;
+        p.initial_max_streams_uni = options_.incoming_uni_streams;
+        p.initial_max_stream_data_uni = options_.incremental_uni && options_.initial_rx_stream_window
+            ? options_.initial_rx_stream_window : kMaxUni;
+        p.initial_max_stream_data_bidi_local = options_.initial_rx_stream_window
+            ? options_.initial_rx_stream_window : kMaxBuffered;
+        p.initial_max_data = options_.initial_rx_conn_window ? options_.initial_rx_conn_window : 2 * kMaxBuffered;
         p.max_datagram_frame_size = options_.max_datagram_frame;
         p.max_idle_timeout = 60 * NGTCP2_SECONDS;
         p.active_connection_id_limit = 4;
@@ -270,6 +277,43 @@ public:
         } catch (...) {
             // Best effort: the next write or read on the session sends it.
         }
+    }
+    StreamPtr try_open_bidi(Deadline dl) override {
+        ready(dl);
+        Id id;
+        const auto result = ngtcp2_conn_open_bidi_stream(conn_, &id, nullptr);
+        if (result == NGTCP2_ERR_STREAM_ID_BLOCKED) return {};
+        check(result);
+        try {
+            rx_[id].managed = true;
+            return std::make_unique<Stream>(shared_from_this(), id);
+        } catch (...) {
+            close();
+            throw;
+        }
+    }
+    WriteProgress write_some_bidi(net::Stream& stream, std::string_view data, bool fin, Deadline dl) override;
+    void wait_io_only(Deadline dl) override { wait_io(dl); }
+    bool alive() const override { return !closed_; }
+    void release_stream(net::Stream& stream, std::optional<std::uint64_t> error) override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        if (!s || closed_) return;
+        const auto id = s->id();
+        if (auto it = rx_.find(id); it != rx_.end()) {
+            auto& r = it->second;
+            if (r.managed) {
+                rebate(r);
+                r.discarded = true;
+                std::string().swap(r.data);
+                r.pos = 0;
+                if (r.closed) rx_.erase(it);
+            } else {
+                // Incremental server uni streams are released after EOF:
+                // read() has already returned the data and stream credit.
+                rx_.erase(it);
+            }
+        }
+        if (error) check(ngtcp2_conn_shutdown_stream(conn_, 0, id, *error));
     }
     StreamPtr accept_uni_stream(Deadline dl) override {
         if (!options_.incremental_uni) fail("quic: incremental unidirectional streams are off");
@@ -344,7 +388,8 @@ public:
         const auto* params = ngtcp2_conn_get_remote_transport_params2(conn_);
         if (!params || params->max_datagram_frame_size <= 3) return 0;
         // Short header (up to 25 bytes), tag, DATAGRAM type and length.
-        return std::min<std::size_t>(kPacket - 44, params->max_datagram_frame_size - 3);
+        const auto path_mtu = options_.path_mtu_discovery ? ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn_) : kPacket;
+        return std::min<std::size_t>(path_mtu - 44, params->max_datagram_frame_size - 3);
     }
     void activate_hysteria2(std::uint64_t brutal_bytes_per_second) override {
         if (closed_) throw NetError(NetError::Kind::Closed, "quic: closed");
@@ -484,7 +529,16 @@ private:
             auto encoded = options_.encode_packet({reinterpret_cast<const char*>(out_.data()), len});
             udp_.conn->send_to(encoded.data(), encoded.size(), udp_.server, dl);
         } else {
-            udp_.conn->send_to(out_.data(), len, udp_.server, dl);
+            try {
+                udp_.conn->send_to(out_.data(), len, udp_.server, dl);
+            } catch (const NetError& e) {
+                // A probe may be rejected locally before it hits the
+                // wire (e.g. an interface with a smaller MTU). Let the
+                // PMTUD loss machinery handle it, not a session abort.
+                if (!options_.path_mtu_discovery || e.kind() != NetError::Kind::Other ||
+                    len <= ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn_))
+                    throw;
+            }
         }
         ms_quic_update_tx_time(conn_, timestamp());
     }
@@ -571,7 +625,14 @@ private:
         }
         check(ngtcp2_conn_extend_max_stream_offset(conn_, id, got));
         ngtcp2_conn_extend_max_offset(conn_, got);
+        if (r.managed) r.consumed += got;
         return got;
+    }
+    void rebate(Rx& r) {
+        if (r.received > r.consumed) {
+            ngtcp2_conn_extend_max_offset(conn_, r.received - r.consumed);
+            r.consumed = r.received;
+        }
     }
     void write(Id id, std::string_view data, bool fin, Deadline dl);
 
@@ -584,7 +645,7 @@ private:
     ngtcp2_crypto_ossl_ctx* tls_ = nullptr;
     SSL* ssl_ = nullptr;
     bool closed_ = false;
-    std::array<Byte, kPacket> out_;
+    std::array<Byte, kProbedPacketLimit> out_;
     std::array<char, 65536> in_;
     std::map<Id, Rx> rx_;
     std::map<Id, Tx> tx_;
@@ -766,6 +827,37 @@ void Session::write(Id id, std::string_view data, bool fin, Deadline dl) try {
     throw;
 }
 
+QuicSession::WriteProgress Session::write_some_bidi(net::Stream& stream, std::string_view data, bool fin, Deadline dl) {
+    ready(dl);
+    auto* s = dynamic_cast<Stream*>(&stream);
+    if (!s || (s->id() & 3) != 0) fail("quic: not a local bidirectional stream");
+    const auto id = s->id();
+    const auto len = std::min<std::size_t>(data.size(), kPacket);
+    if (buffered_ + len > kMaxBuffered) return {0, false};
+    // ngtcp2 retains accepted bytes until acknowledged. Allocate the
+    // ownership record before asking it to borrow the buffer.
+    auto chunk = std::make_shared<const std::string>(data.substr(0, len));
+    auto& tx = tx_[id];
+    tx.pending.push_back({tx.offset, chunk});
+    const auto flags = fin && len == data.size() ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+    ngtcp2_ssize consumed = -1;
+    const auto n = ngtcp2_conn_write_stream(conn_, nullptr, nullptr, out_.data(), out_.size(), &consumed,
+                                           flags, id, bytes(*chunk), len, timestamp());
+    if (consumed > 0) {
+        tx.offset += static_cast<std::uint64_t>(consumed);
+        tx.pending.back().end = tx.offset;
+        buffered_ += len;
+    } else {
+        tx.pending.pop_back();
+    }
+    if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) return {0, false};
+    if (n == NGTCP2_ERR_STREAM_SHUT_WR || n == NGTCP2_ERR_STREAM_NOT_FOUND)
+        throw NetError(NetError::Kind::Closed, "quic: stream write side shut down");
+    check(n);
+    if (n) send(n, dl);
+    return {consumed > 0 ? static_cast<std::size_t>(consumed) : 0u, n == 0};
+}
+
 ngtcp2_callbacks Session::callbacks(bool jls) {
     ngtcp2_callbacks c{};
     c.client_initial = jls ? &Session::jls_client_initial : ngtcp2_crypto_client_initial_cb;
@@ -790,12 +882,19 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
             return NGTCP2_ERR_CALLBACK_FAILURE;
         return 0;
     };
-    c.recv_stream_data = [](ngtcp2_conn*, std::uint32_t flags, Id id, std::uint64_t, const Byte* data,
+    c.recv_stream_data = [](ngtcp2_conn*, std::uint32_t flags, Id id, std::uint64_t off, const Byte* data,
                             std::size_t len, void* user, void*) -> int {
         auto& s = *static_cast<Session*>(user);
         try {
             const bool uni = (id & 3) == 3;
             auto& r = s.rx_[id];
+            if (r.managed) {
+                r.received = std::max(r.received, off + len);
+                if (r.discarded) {
+                    s.rebate(r);
+                    return 0;
+                }
+            }
             if (r.pos) {
                 r.data.erase(0, r.pos);
                 r.pos = 0;
@@ -805,7 +904,9 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
                 r.announced = true;
                 s.new_uni_.push_back(id);
             }
-            if (r.data.size() + len > (uni && !incremental ? kMaxUni : kMaxBuffered))
+            const auto limit = std::max({std::uint64_t(kMaxBuffered), s.options_.initial_rx_stream_window,
+                                         s.options_.max_rx_stream_window});
+            if (r.data.size() + len > (uni && !incremental ? kMaxUni : limit))
                 return NGTCP2_ERR_CALLBACK_FAILURE;
             if (len) r.data.append(reinterpret_cast<const char*>(data), len);
             if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
@@ -838,9 +939,16 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
         }
         return 0;
     };
-    c.stream_reset = [](ngtcp2_conn*, Id id, std::uint64_t, std::uint64_t, void* user, void*) {
+    c.stream_reset = [](ngtcp2_conn*, Id id, std::uint64_t final_size, std::uint64_t, void* user, void*) {
         auto& s = *static_cast<Session*>(user);
-        if (auto it = s.rx_.find(id); it != s.rx_.end()) it->second.reset = true;
+        if (auto it = s.rx_.find(id); it != s.rx_.end()) {
+            auto& r = it->second;
+            r.reset = true;
+            if (r.managed) {
+                r.received = std::max(r.received, final_size);
+                if (r.discarded) s.rebate(r);
+            }
+        }
         return 0;
     };
     c.stream_close = [](ngtcp2_conn*, std::uint32_t flags, Id id, std::uint64_t, void* user, void*) {
@@ -851,6 +959,11 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
         }
         if ((id & 3) == 3 && !s.options_.incremental_uni) s.rx_.erase(id);
         else if (auto it = s.rx_.find(id); it != s.rx_.end()) {
+            if (it->second.discarded) {
+                s.rx_.erase(it);
+                return 0;
+            }
+            it->second.closed = true;
             it->second.fin = true;
             if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) it->second.reset = true;
         }

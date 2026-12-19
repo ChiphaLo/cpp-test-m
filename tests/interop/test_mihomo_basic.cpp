@@ -164,8 +164,8 @@ TEST(MihomoTrustTunnel, Http2Udp) {
               true, 200000});
 }
 
-// Each debug event records the address (including the ephemeral TCP port)
-// on the H2 connection which carried that CONNECT. Unlike echo alone, this
+// Each debug event records the peer address (including the ephemeral port)
+// on the HTTP connection which carried that CONNECT. Unlike echo alone, this
 // observes physical reuse and pool splitting at the real proxy.
 std::vector<std::string> trust_request_peers(const std::string& log) {
     constexpr std::string_view prefix = "[user] request from 127.0.0.1:";
@@ -178,7 +178,7 @@ std::vector<std::string> trust_request_peers(const std::string& log) {
     return ports;
 }
 
-ms::proxy::OutboundPtr trust_h2_outbound(const std::string& port, const std::string& opts, std::string& err) {
+ms::proxy::OutboundPtr trust_outbound(const std::string& port, const std::string& opts, std::string& err) {
     return ms::proxy::make_outbound(
         YAML::Load("{name: t, type: trusttunnel, server: 127.0.0.1, port: " + port +
                    ", username: user, password: pass, skip-cert-verify: true, udp: true, " + opts + "}"), err);
@@ -192,13 +192,13 @@ void trust_ping(ms::net::Stream& s, const std::string& payload) {
     EXPECT_EQ(result, payload);
 }
 
-TEST(MihomoTrustTunnel, Http2ReuseTcpUdpAndHealthCheck) {
+void check_trust_reuse(const std::string& transport_opts) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     const auto port = std::to_string(interop::free_port());
     interop::MihomoServer srv({interop::replace_all(kTrustIn, "{PORT}", port)}, {}, true);
     ASSERT_TRUE(srv.ready()) << srv.log_text();
     std::string err;
-    auto ob = trust_h2_outbound(port, "max-connections: 1, health-check: true", err);
+    auto ob = trust_outbound(port, "max-connections: 1, health-check: true" + transport_opts, err);
     ASSERT_TRUE(ob) << err;
     auto echo = interop::echo_server();
     try {
@@ -244,13 +244,15 @@ TEST(MihomoTrustTunnel, Http2ReuseTcpUdpAndHealthCheck) {
     }
 }
 
-TEST(MihomoTrustTunnel, Http2PoolSpreadsAndReusesLeastActive) {
+TEST(MihomoTrustTunnel, Http2ReuseTcpUdpAndHealthCheck) { check_trust_reuse(""); }
+
+void check_trust_spread(const std::string& transport_opts) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     const auto port = std::to_string(interop::free_port());
     interop::MihomoServer srv({interop::replace_all(kTrustIn, "{PORT}", port)}, {}, true);
     ASSERT_TRUE(srv.ready()) << srv.log_text();
     std::string err;
-    auto ob = trust_h2_outbound(port, "max-connections: 2, min-streams: 2, max-streams: 1", err);
+    auto ob = trust_outbound(port, "max-connections: 2, min-streams: 2, max-streams: 1" + transport_opts, err);
     ASSERT_TRUE(ob) << err;
     auto echo = interop::echo_server();
     try {
@@ -274,6 +276,8 @@ TEST(MihomoTrustTunnel, Http2PoolSpreadsAndReusesLeastActive) {
     }
 }
 
+TEST(MihomoTrustTunnel, Http2PoolSpreadsAndReusesLeastActive) { check_trust_spread(""); }
+
 TEST(MihomoTrustTunnel, Http2ReplacesDeadIdleConnection) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     const auto port = std::to_string(interop::free_port());
@@ -281,7 +285,7 @@ TEST(MihomoTrustTunnel, Http2ReplacesDeadIdleConnection) {
     auto srv = std::make_unique<interop::MihomoServer>(listeners);
     ASSERT_TRUE(srv->ready()) << srv->log_text();
     std::string err;
-    auto ob = trust_h2_outbound(port, "max-connections: 1", err);
+    auto ob = trust_outbound(port, "max-connections: 1", err);
     ASSERT_TRUE(ob) << err;
     auto echo = interop::echo_server();
     try {
@@ -296,6 +300,9 @@ TEST(MihomoTrustTunnel, Http2ReplacesDeadIdleConnection) {
 }
 
 #ifdef MIAOSPEED_HAVE_QUIC
+TEST(MihomoTrustTunnel, Http3ReuseTcpUdpAndHealthCheck) { check_trust_reuse(", quic: true"); }
+TEST(MihomoTrustTunnel, Http3PoolSpreadsAndReusesLeastActive) { check_trust_spread(", quic: true"); }
+
 TEST(MihomoTrustTunnel, Http3TcpAndUdp) {
     run_case({"trusttunnel-h3", kTrustIn,
               "{name: trust, type: trusttunnel, server: 127.0.0.1, port: {PORT}, username: user, password: pass, "

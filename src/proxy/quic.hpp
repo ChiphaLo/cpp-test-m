@@ -55,6 +55,12 @@ struct QuicOptions {
     // Server-initiated unidirectional streams are read as they arrive
     // through accept_uni_stream() instead of whole through recv_uni().
     bool incremental_uni = false;
+    // Optional per-protocol receive flow control; zero keeps the base
+    // initial window or disables autotuning, respectively.
+    std::uint64_t initial_rx_stream_window = 0, max_rx_stream_window = 0;
+    std::uint64_t initial_rx_conn_window = 0, max_rx_conn_window = 0;
+    std::uint64_t incoming_uni_streams = 32;
+    bool path_mtu_discovery = false;
     // Masque: called with the SSL* before the handshake (client
     // certificate, verification mode) and after it (pinned server key;
     // throw to fail the connection).
@@ -97,6 +103,21 @@ public:
     virtual void finish_stream(net::Stream&, Deadline) { fail("quic: cannot finish this stream"); }
     // Cancels both directions of a stream from open_bidi (best effort).
     virtual void abort_stream(net::Stream&, std::uint64_t) noexcept {}
+    // Multiplexed driver API. A single owner calls these, interleaving
+    // requests between calls rather than blocking on one stream's credit.
+    struct WriteProgress {
+        std::size_t bytes;
+        bool wait_for_io;  // retry after I/O without a preceding flush
+    };
+    virtual StreamPtr try_open_bidi(Deadline) { fail("quic: incremental open unsupported"); }
+    virtual WriteProgress write_some_bidi(net::Stream&, std::string_view, bool, Deadline) {
+        fail("quic: incremental write unsupported");
+    }
+    virtual void wait_io_only(Deadline) { fail("quic: I/O waiting unsupported"); }
+    // Release an incremental stream, including unread receive credit.
+    // An empty error is only for a peer FIN already consumed to EOF.
+    virtual void release_stream(net::Stream&, std::optional<std::uint64_t>) {}
+    virtual bool alive() const { return true; }
     virtual void send_datagram(std::string_view data, Deadline dl) = 0;
     virtual std::string recv_datagram(Deadline dl) = 0;
     virtual std::size_t max_datagram_size() const = 0;

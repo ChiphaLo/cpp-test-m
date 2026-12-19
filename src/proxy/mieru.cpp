@@ -1,7 +1,7 @@
 // Mieru, following enfein/mieru v3.38 (pkg/protocol, pkg/cipher,
 // apis/trafficpattern, apis/internal) and mihomo's adapter/outbound/mieru.go.
 //
-// Every proxy connection is one mieru session on its own underlay:
+// Each proxy connection is a mieru session. TCP sessions may share an underlay:
 //  * TCP: segments on a TCP connection. The XChaCha20-Poly1305 nonce is
 //    sent once per direction and then incremented for every AEAD call.
 //  * UDP: one datagram per segment, each with its own nonce, carried by a
@@ -28,10 +28,12 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <random>
 #include <thread>
+#include <unordered_map>
 
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
@@ -450,6 +452,7 @@ struct Config {
     int mtu = kDefaultMTU;
     bool udp = false;
     bool no_wait = false;
+    int multiplex_factor = 1;
     std::string server;
     std::uint16_t port_lo = 0, port_hi = 0;
     // Host-dependent constants (rng.FixedIntV*).
@@ -765,28 +768,172 @@ std::uint32_t new_session_id() {
 
 // ---------------------------------------------------------- TCP underlay
 
-class TcpSession final : public net::Stream {
+using namespace std::chrono_literals;
+
+struct TcpChannel {
+    std::uint32_t sid = 0, next_send = 0;
+    Bytes receive;
+    std::size_t pos = 0;
+    bool opened = false, eof = false, closed = false, reset = false, interrupted = false;
+};
+
+class TcpCarrier {
 public:
-    TcpSession(StreamPtr inner, ConfigPtr cfg)
+    TcpCarrier(StreamPtr inner, ConfigPtr cfg)
         : inner_(std::move(inner)),
           cfg_(std::move(cfg)),
           send_(*cfg_, derive_key(cfg_->username, cfg_->password, unix_ms_now()), true),
           recv_(*cfg_, derive_key(cfg_->username, cfg_->password, unix_ms_now()), true),
-          sid_(new_session_id()) {}
+          remote_(inner_->remote_address()) {
+        if (!inner_->cooperative_reads()) mfail("TCP underlay requires cooperative I/O");
+        worker_ = std::thread([this] { loop(); });
+    }
+    ~TcpCarrier() {
+        {
+            std::scoped_lock lock(mu_);
+            stop_ = true;
+        }
+        worker_.join();
+    }
 
-    ~TcpSession() override { close(); }
+    bool reusable() const {
+        std::scoped_lock lock(mu_);
+        return !failure_ && in_bytes_ < volume_limit() && out_bytes_ < volume_limit();
+    }
+    bool retired() const {
+        std::scoped_lock lock(mu_);
+        return failure_ || (channels_.empty() && (in_bytes_ >= volume_limit() || out_bytes_ >= volume_limit()));
+    }
+    std::shared_ptr<TcpChannel> open() {
+        std::scoped_lock lock(mu_);
+        check_carrier();
+        auto ch = std::make_shared<TcpChannel>();
+        do {
+            ch->sid = new_session_id();
+        } while (channels_.count(ch->sid));
+        channels_.emplace(ch->sid, ch);
+        return ch;
+    }
+    const std::string& remote() const { return remote_; }
 
-    void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        std::lock_guard lk(wmu_);
-        if (closed_) throw NetError(NetError::Kind::Closed, "mieru: session closed");
-        const char* p = static_cast<const char*>(buf);
+    void write(const std::shared_ptr<TcpChannel>& ch, const void* buf, std::size_t n, Deadline dl) {
+        const char* ptr = static_cast<const char*>(buf);
+        do {
+            const auto count = std::min(n, 4 * kMaxPDU);
+            submit(ch, count ? std::string_view(ptr, count) : std::string_view{}, false, dl);
+            if (count == 0) break;
+            ptr += count;
+            n -= count;
+        } while (n != 0);
+    }
+
+    std::size_t read(const std::shared_ptr<TcpChannel>& ch, void* buf, std::size_t n, Deadline dl) {
+        if (n == 0) return 0;
+        std::unique_lock lock(mu_);
+        if (!cv_.wait_until(lock, dl, [&] {
+                return ch->interrupted || ch->pos < ch->receive.size() || ch->eof ||
+                       ch->closed || ch->reset || failure_;
+            })) timeout();
+        if (ch->interrupted) {
+            ch->interrupted = false;
+            throw NetError(NetError::Kind::Timeout, "mieru: read interrupted");
+        }
+        if (ch->closed || ch->reset) closed();
+        if (ch->pos < ch->receive.size()) {
+            const auto k = std::min(n, ch->receive.size() - ch->pos);
+            std::memcpy(buf, ch->receive.data() + ch->pos, k);
+            ch->pos += k;
+            buffered_ -= k;
+            if (ch->pos == ch->receive.size()) clear_data(*ch);
+            return k;
+        }
+        if (ch->eof) return 0;
+        check_carrier();
+        return 0;
+    }
+
+    void close(const std::shared_ptr<TcpChannel>& ch) {
+        {
+            std::scoped_lock lock(mu_);
+            if (ch->closed) return;
+            ch->closed = true;
+            clear_data(*ch);
+            channels_.erase(ch->sid);
+            if (channels_.empty()) empty_since_ = net::Clock::now();
+            cv_.notify_all();
+            if (ch->reset || ch->eof || failure_) return;
+        }
+        try {
+            submit(ch, {}, true, net::after_ms(250));
+        } catch (...) {
+        }
+    }
+
+    void interrupt(const std::shared_ptr<TcpChannel>& ch) {
+        std::scoped_lock lock(mu_);
+        ch->interrupted = true;
+        cv_.notify_all();
+    }
+
+private:
+    struct Operation {
+        struct Stop {};
+        std::shared_ptr<TcpChannel> channel;
+        Bytes payload;
+        Deadline dl;
+        bool close = false, started = false, finished = false, cancelled = false, rejected = false;
+    };
+
+    static constexpr std::size_t kStreamBuffer = 4u << 20, kCarrierBuffer = 32u << 20;
+    std::uint64_t volume_limit() const { return std::uint64_t{512 * 1024 * 1024} << cfg_->multiplex_factor; }
+    [[noreturn]] static void timeout() { throw NetError(NetError::Kind::Timeout, "mieru: TCP session deadline"); }
+    [[noreturn]] static void closed() { throw NetError(NetError::Kind::Closed, "mieru: TCP session closed"); }
+    void check_carrier() const {
+        if (failure_) std::rethrow_exception(failure_);
+    }
+    void clear_data(TcpChannel& ch) {
+        buffered_ -= ch.receive.size() - ch.pos;
+        ch.receive.clear();
+        ch.pos = 0;
+    }
+
+    void submit(const std::shared_ptr<TcpChannel>& ch, std::string_view bytes, bool close, Deadline dl) {
+        auto op = std::make_shared<Operation>();
+        op->channel = ch;
+        op->payload = bytes;
+        op->dl = dl;
+        op->close = close;
+        std::unique_lock lock(mu_);
+        if (!cv_.wait_until(lock, dl, [&] { return failure_ || queued_ + bytes.size() <= kCarrierBuffer; })) timeout();
+        check_carrier();
+        if (net::Clock::now() >= dl) timeout();
+        queued_ += bytes.size();
+        pending_.push_back(op);
+        if (!cv_.wait_until(lock, dl, [&] { return failure_ || op->finished; })) {
+            if (!op->started) op->cancelled = true;
+            timeout();
+        }
+        if (!op->finished) check_carrier();
+        if (op->rejected) closed();
+    }
+
+    void send_wire(const Bytes& out, Deadline dl) {
+        if (out.empty()) return;
+        inner_->write_all(out, dl);
+        std::scoped_lock lock(mu_);
+        out_bytes_ += out.size();
+    }
+
+    void send_data(TcpChannel& ch, std::string_view bytes, Deadline dl) {
+        const char* p = bytes.data();
+        std::size_t n = bytes.size();
         std::string out;
-        if (!opened_) {
-            opened_ = true;
+        if (!ch.opened) {
+            ch.opened = true;
             const bool piggy = !cfg_->tp.low_entropy_mode && n <= kMaxSessionOpenPayload;
-            append_session(out, kOpenSessionRequest, next_send_++, 0, piggy ? std::string_view(p, n) : std::string_view{});
+            append_session(out, ch, kOpenSessionRequest, piggy ? bytes : std::string_view{});
             if (piggy) {
-                inner_->write_all(out, dl);
+                send_wire(out, dl);
                 return;
             }
         }
@@ -797,64 +944,32 @@ public:
             std::size_t off = 0;
             for (std::size_t i = nfrag; i-- > 0;) {
                 const std::size_t part = std::min(frag, chunk - off);
-                append_data(out, std::string_view(p + off, part), static_cast<std::uint8_t>(i));
+                append_data(out, ch, std::string_view(p + off, part), static_cast<std::uint8_t>(i));
                 off += part;
             }
             p += chunk;
             n -= chunk;
             if (out.size() >= 256 * 1024) {
-                inner_->write_all(out, dl);
+                send_wire(out, dl);
                 out.clear();
             }
         }
-        if (!out.empty()) inner_->write_all(out, dl);
+        send_wire(out, dl);
     }
 
-    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
-        std::lock_guard lk(rmu_);
-        while (rpos_ >= rbuf_.size()) {
-            if (eof_) return 0;
-            rbuf_.clear();
-            rpos_ = 0;
-            read_segment(dl);
-        }
-        const std::size_t k = std::min(n, rbuf_.size() - rpos_);
-        std::memcpy(buf, rbuf_.data() + rpos_, k);
-        rpos_ += k;
-        return k;
-    }
-
-    void close() override {
-        if (closed_.exchange(true)) return;
-        if (opened_ && wmu_.try_lock()) {
-            try {
-                std::string out;
-                append_session(out, kCloseSessionRequest, next_send_++, 0, {});
-                inner_->write_all(out, net::after_ms(500));
-            } catch (const std::exception&) {
-            }
-            wmu_.unlock();
-        }
-        inner_->close();
-    }
-
-    std::string remote_address() const override { return inner_->remote_address(); }
-
-private:
-    void append_session(std::string& out, std::uint8_t proto, std::uint32_t seq, std::uint8_t status,
-                        std::string_view payload) {
+    void append_session(std::string& out, TcpChannel& ch, std::uint8_t proto, std::string_view payload) {
         const Bytes pad = session_padding(*cfg_, false, payload.size());
-        out += send_.seal_next(session_meta(proto, sid_, seq, status, static_cast<std::uint16_t>(payload.size()),
+        out += send_.seal_next(session_meta(proto, ch.sid, ch.next_send++, 0, static_cast<std::uint16_t>(payload.size()),
                                             static_cast<std::uint8_t>(pad.size())));
         if (!payload.empty()) out += send_.seal_next(payload);
         out += pad;
     }
 
-    void append_data(std::string& out, std::string_view payload, std::uint8_t fragment) {
+    void append_data(std::string& out, TcpChannel& ch, std::string_view payload, std::uint8_t fragment) {
         DataAck d;
         d.proto = cfg_->tp.low_entropy_mode ? kDataC2SLowEntropy : kDataC2S;
-        d.sid = sid_;
-        d.seq = next_send_++;
+        d.sid = ch.sid;
+        d.seq = ch.next_send++;
         d.unack = 0;
         d.window = 4096;
         d.fragment = fragment;
@@ -876,6 +991,10 @@ private:
     Bytes read_n(std::size_t n, Deadline dl) {
         Bytes b(n, '\0');
         if (n) inner_->read_exact(b.data(), n, dl);
+        {
+            std::scoped_lock lock(mu_);
+            in_bytes_ += n;
+        }
         return b;
     }
 
@@ -889,31 +1008,14 @@ private:
         if (!recv_.has_nonce()) recv_.set_nonce(read_n(kNonceSize, dl));
         const Bytes meta = open_or_fail(read_n(kMetaLen + kTagSize, dl));
         const auto proto = static_cast<std::uint8_t>(meta[0]);
-        if (be32(meta.data() + 6) != sid_) mfail("segment for an unknown session");
+        const auto sid = be32(meta.data() + 6);
         if (is_session_proto(proto)) {
             const std::uint16_t plen = be16(meta.data() + 15);
             if (plen > kMaxSessionOpenPayload) mfail("session payload too large");
             Bytes payload;
             if (plen) payload = open_or_fail(read_n(plen + kTagSize, dl));
             read_n(static_cast<std::uint8_t>(meta[17]), dl);
-            switch (proto) {
-                case kOpenSessionResponse: rbuf_ += payload; break;
-                case kCloseSessionRequest: {
-                    eof_ = true;
-                    std::unique_lock wl(wmu_, std::try_to_lock);
-                    if (wl.owns_lock() && !closed_) {
-                        try {
-                            std::string out;
-                            append_session(out, kCloseSessionResponse, next_send_++, 0, {});
-                            inner_->write_all(out, net::after_ms(500));
-                        } catch (const std::exception&) {
-                        }
-                    }
-                    break;
-                }
-                case kCloseSessionResponse: eof_ = true; break;
-                default: mfail("unexpected segment type " + std::to_string(proto));
-            }
+            dispatch(sid, proto, payload);
             return;
         }
         if (!is_data_ack_proto(proto)) mfail("invalid segment type " + std::to_string(proto));
@@ -931,23 +1033,161 @@ private:
             payload = open_or_fail(wire);
         }
         read_n(d.suffix, dl);
-        if (proto == kDataS2C || proto == kDataS2CLowEntropy)
-            rbuf_ += payload;
-        else if (proto != kAckS2C)
-            mfail("unexpected segment type " + std::to_string(proto));
+        dispatch(sid, proto, payload);
+    }
+
+    void dispatch(std::uint32_t sid, std::uint8_t proto, std::string_view payload) {
+        std::shared_ptr<TcpChannel> ch;
+        std::uint8_t reply = 0;
+        {
+            std::scoped_lock lock(mu_);
+            auto it = channels_.find(sid);
+            if (it == channels_.end()) return;  // authenticated frame for a locally closed session
+            ch = it->second;
+            switch (proto) {
+            case kOpenSessionResponse:
+            case kDataS2C:
+            case kDataS2CLowEntropy:
+                if (ch->eof || ch->reset || payload.empty()) return;
+                if (ch->receive.size() - ch->pos + payload.size() > kStreamBuffer ||
+                    buffered_ + payload.size() > kCarrierBuffer) {
+                    ch->reset = true;
+                    clear_data(*ch);
+                    reply = kCloseSessionRequest;
+                } else {
+                    if (ch->pos && ch->pos >= ch->receive.size() / 2) {
+                        ch->receive.erase(0, ch->pos);
+                        ch->pos = 0;
+                    }
+                    ch->receive += payload;
+                    buffered_ += payload.size();
+                }
+                break;
+            case kCloseSessionRequest:
+                reply = kCloseSessionResponse;
+                [[fallthrough]];
+            case kCloseSessionResponse:
+                ch->eof = true;
+                break;
+            case kAckS2C: break;
+            default: mfail("unexpected segment type " + std::to_string(proto));
+            }
+            cv_.notify_all();
+        }
+        if (reply != 0) {
+            Bytes out;
+            append_session(out, *ch, reply, {});
+            send_wire(out, net::after_ms(500));
+        }
+    }
+
+    // One owner keeps the AEAD nonce chain and wire writes in the same order.
+    // A read only yields at TCP while no operation is pending on its socket.
+    void drain() {
+        for (int budget = 0; budget < 8; ++budget) {
+            std::shared_ptr<Operation> op;
+            {
+                std::scoped_lock lock(mu_);
+                if (stop_ || (channels_.empty() && pending_.empty() && net::Clock::now() - empty_since_ > 2min))
+                    throw Operation::Stop{};
+                if (pending_.empty()) return;
+                op = pending_.front();
+                pending_.pop_front();
+                queued_ -= op->payload.size();
+                cv_.notify_all();
+                if (op->cancelled || net::Clock::now() >= op->dl) continue;
+                if (!op->close && (op->channel->closed || op->channel->eof || op->channel->reset)) {
+                    op->rejected = true;
+                    op->finished = true;
+                    cv_.notify_all();
+                    continue;
+                }
+                op->started = true;
+            }
+            auto& ch = *op->channel;
+            if (op->close) {
+                if (ch.opened) {
+                    Bytes out;
+                    append_session(out, ch, kCloseSessionRequest, {});
+                    send_wire(out, op->dl);
+                }
+            } else {
+                send_data(ch, op->payload, std::min(op->dl, net::Clock::now() + 20s));
+            }
+            {
+                std::scoped_lock lock(mu_);
+                op->finished = true;
+                cv_.notify_all();
+            }
+        }
+    }
+
+    void loop() noexcept {
+        std::exception_ptr cause;
+        try {
+            for (;;) {
+                drain();
+                net::ReadCooperation cooperative([this] { drain(); });
+                // Never time-slice encrypted reads: they can already have
+                // consumed the metadata or advanced the carrier nonce.
+                read_segment(Deadline::max());
+            }
+        } catch (const Operation::Stop&) {
+            cause = std::make_exception_ptr(NetError(NetError::Kind::Closed, "mieru: TCP underlay stopped"));
+        } catch (...) {
+            cause = std::current_exception();
+        }
+        {
+            std::scoped_lock lock(mu_);
+            failure_ = cause;
+            pending_.clear();
+            queued_ = 0;
+            cv_.notify_all();
+        }
+        try {
+            inner_->close();
+        } catch (...) {
+        }
     }
 
     StreamPtr inner_;
     ConfigPtr cfg_;
     Block send_, recv_;
-    std::uint32_t sid_;
-    std::mutex wmu_, rmu_;
-    std::uint32_t next_send_ = 0;
-    bool opened_ = false;
-    std::atomic<bool> closed_{false};
-    bool eof_ = false;
-    Bytes rbuf_;
-    std::size_t rpos_ = 0;
+    std::string remote_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::unordered_map<std::uint32_t, std::shared_ptr<TcpChannel>> channels_;
+    std::deque<std::shared_ptr<Operation>> pending_;
+    std::uint64_t in_bytes_ = 0, out_bytes_ = 0;
+    std::size_t queued_ = 0, buffered_ = 0;
+    Deadline empty_since_ = net::Clock::now();
+    std::exception_ptr failure_;
+    bool stop_ = false;
+    std::thread worker_;
+};
+
+class TcpSession final : public net::Stream {
+public:
+    explicit TcpSession(std::shared_ptr<TcpCarrier> carrier)
+        : carrier_(std::move(carrier)), channel_(carrier_->open()) {}
+    ~TcpSession() override { close(); }
+    void write_all(const void* buf, std::size_t n, Deadline dl) override {
+        std::unique_lock lock(write_mu_, std::defer_lock);
+        if (!lock.try_lock_until(dl)) throw NetError(NetError::Kind::Timeout, "mieru: TCP session write deadline");
+        carrier_->write(channel_, buf, n, dl);
+    }
+    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override { return carrier_->read(channel_, buf, n, dl); }
+    void close() override {
+        std::scoped_lock lock(write_mu_);
+        carrier_->close(channel_);
+    }
+    void interrupt() override { carrier_->interrupt(channel_); }
+    std::string remote_address() const override { return carrier_->remote(); }
+
+private:
+    std::shared_ptr<TcpCarrier> carrier_;
+    std::shared_ptr<TcpChannel> channel_;
+    std::timed_mutex write_mu_;
 };
 
 // ---------------------------------------------------------- UDP underlay
@@ -1569,7 +1809,32 @@ public:
 
     StreamPtr open_session(Deadline dl) {
         if (cfg->udp) return std::make_unique<PacketSession>(cfg, dl);
-        return std::make_unique<TcpSession>(dial_server(cfg->server, cfg->pick_port(), dl, cfg->opts), cfg);
+        const auto open_carrier = [&] {
+            return std::make_shared<TcpCarrier>(dial_server(cfg->server, cfg->pick_port(), dl, cfg->opts), cfg);
+        };
+        const int factor = cfg->multiplex_factor;
+        if (factor == 0) return std::make_unique<TcpSession>(open_carrier());
+        std::unique_lock lock(pool_mu_, std::defer_lock);
+        if (!lock.try_lock_until(dl)) throw NetError(NetError::Kind::Timeout, "mieru: TCP underlay pool deadline");
+        std::erase_if(tcp_pool_, [](const auto& c) { return c->retired(); });
+        std::vector<std::shared_ptr<TcpCarrier>> active;
+        for (const auto& c : tcp_pool_)
+            if (c->reusable()) active.push_back(c);
+        // One slot opens a new underlay; each reusable underlay has factor slots.
+        const auto existing = active.size() * static_cast<std::size_t>(factor);
+        auto slot = static_cast<std::size_t>(crypto::random_u64() % (existing + 1));
+        if (slot < existing) {
+            const auto& c = active[slot / factor];
+            try {
+                return std::make_unique<TcpSession>(c);
+            } catch (const NetError&) {
+                if (net::Clock::now() >= dl) throw;
+            }
+        }
+        auto c = open_carrier();
+        auto session = std::make_unique<TcpSession>(c);
+        tcp_pool_.push_back(std::move(c));
+        return session;
     }
 
     StreamPtr dial(const std::string& host, std::uint16_t port, Deadline dl) override {
@@ -1592,6 +1857,10 @@ public:
     }
 
     ConfigPtr cfg;
+
+private:
+    std::timed_mutex pool_mu_;
+    std::vector<std::shared_ptr<TcpCarrier>> tcp_pool_;
 };
 
 }  // namespace
@@ -1658,13 +1927,12 @@ OutboundPtr make_mieru(const Opts& o, std::string& err) {
         err = "password is empty";
         return nullptr;
     }
-    // Multiplexing only decides how sessions share underlays; every session
-    // here has its own, which any server accepts.
     if (const auto m = o.str("multiplexing"); !m.empty()) {
-        static const char* kLevels[] = {"MULTIPLEXING_DEFAULT", "MULTIPLEXING_OFF", "MULTIPLEXING_LOW",
-                                        "MULTIPLEXING_MIDDLE", "MULTIPLEXING_HIGH"};
-        if (std::find_if(std::begin(kLevels), std::end(kLevels), [&](const char* l) { return m == l; }) ==
-            std::end(kLevels)) {
+        if (m == "MULTIPLEXING_OFF") cfg->multiplex_factor = 0;
+        else if (m == "MULTIPLEXING_LOW" || m == "MULTIPLEXING_DEFAULT") cfg->multiplex_factor = 1;
+        else if (m == "MULTIPLEXING_MIDDLE") cfg->multiplex_factor = 2;
+        else if (m == "MULTIPLEXING_HIGH") cfg->multiplex_factor = 3;
+        else {
             err = "invalid multiplexing level: " + m;
             return nullptr;
         }

@@ -348,6 +348,29 @@ public:
         }
         over_stream_ = o.boolean("udp-over-stream");
         quic_.incremental_uni = true;
+        // The upstream names are reversed relative to the transport
+        // parameter names: recv-window-conn controls the per-stream window.
+        const auto stream_window = quic_uint_option(o, "recv-window-conn");
+        const auto conn_window = quic_uint_option(o, "recv-window");
+        constexpr unsigned kDefaultStreamWindow = 15u << 20, kDefaultConnWindow = 64u << 20;
+        if (stream_window > kDefaultConnWindow || conn_window > kDefaultConnWindow)
+            fail("shadowquic: receive windows above 64 MiB are unsupported");
+        quic_.initial_rx_stream_window = stream_window ? stream_window : kDefaultStreamWindow / 10;
+        quic_.max_rx_stream_window = stream_window ? stream_window : kDefaultStreamWindow;
+        quic_.initial_rx_conn_window = conn_window ? conn_window : kDefaultConnWindow / 10;
+        quic_.max_rx_conn_window = conn_window ? conn_window : kDefaultConnWindow;
+        std::int64_t max_open = 0;
+        if (o.has("max-open-streams")) {
+            const auto value = o.str("max-open-streams");
+            const auto end = value.data() + value.size();
+            const auto r = std::from_chars(value.data(), end, max_open);
+            if (r.ec != std::errc{} || r.ptr != end) fail("shadowquic: invalid max-open-streams");
+        }
+        if (max_open > 4096) fail("shadowquic: max-open-streams exceeds 4096");
+        // ShadowQuic uses server-initiated uni streams for UDP-over-stream;
+        // it has no use for unsolicited server-initiated bidi streams.
+        quic_.incoming_uni_streams = max_open > 0 ? max_open : max_open == 0 ? 1024 : 0;
+        quic_.path_mtu_discovery = !o.boolean("disable-mtu-discovery");
         const auto keep_alive = o.integer("keep-alive-interval");
         if (keep_alive > 0) quic_.keep_alive_ms = static_cast<std::uint64_t>(keep_alive);
         const auto frame = o.integer("max-datagram-frame-size");

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <future>
 #include <random>
 #include <thread>
 
@@ -116,6 +117,72 @@ TEST(MihomoMieru, UdpUnderlayWithLoss) {
 
 TEST(MihomoMieru, TcpUnderlay) {
     run_case({"mieru-tcp", mieru_in("TCP"), mieru_out("TCP"), true, 4 * 1024 * 1024});
+}
+
+TEST(MihomoMieru, TcpMultiplexingSharesAuthenticatedCarrier) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    const std::string pattern = ", traffic-pattern: MgQIAhAD";
+    interop::MihomoServer server({interop::replace_all(mieru_in("TCP", pattern), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    std::atomic<std::size_t> underlays = 0;
+    testsupport::TestServer relay([&](ms::net::Stream& client) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        testsupport::FdStream target(fd);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return;
+        ++underlays;
+        auto copy = [](ms::net::Stream& from, ms::net::Stream& to) {
+            try {
+                char buf[1024];  // deliberately fragment TCP writes
+                while (auto n = from.read_some(buf, sizeof buf, ms::net::after_ms(5000)))
+                    to.write_all(buf, n, ms::net::after_ms(5000));
+            } catch (const ms::net::NetError&) {
+            }
+        };
+        auto uplink = std::thread([&] {
+            copy(client, target);
+            ::shutdown(fd, SHUT_WR);
+        });
+        copy(target, client);
+        uplink.join();
+    });
+    auto echo = interop::echo_server();
+    for (const auto& [level, count] : {std::pair{"MULTIPLEXING_HIGH", 12}, std::pair{"MULTIPLEXING_OFF", 3}}) {
+        SCOPED_TRACE(level);
+        const auto before = underlays.load();
+        std::string err;
+        const auto opts = mieru_out("TCP", pattern + ", multiplexing: " + level);
+        auto outbound = ms::proxy::make_outbound(
+            YAML::Load(interop::replace_all(opts, "{PORT}", std::to_string(relay.port()))), err);
+        ASSERT_TRUE(outbound) << err;
+        const auto dl = ms::net::after_ms(8000);
+        std::vector<ms::net::StreamPtr> streams;
+        for (int i = 0; i < count; ++i) streams.push_back(outbound->dial("127.0.0.1", echo->port(), dl));
+        const auto used = underlays.load() - before;
+        if (count == 3) EXPECT_EQ(used, 3u);
+        else {
+            EXPECT_GE(used, 1u);
+            EXPECT_LT(used, streams.size());
+        }
+        std::vector<std::future<bool>> echoes;
+        for (std::size_t i = 0; i < streams.size(); ++i) {
+            echoes.push_back(std::async(std::launch::async, [&, i] {
+                auto& s = *streams[i];
+                const std::string payload(32769 + i, static_cast<char>('a' + i));
+                s.write_all(payload, dl);
+                std::string got(payload.size(), '\0');
+                s.read_exact(got.data(), got.size(), dl);
+                s.close();
+                return got == payload;
+            }));
+        }
+        for (auto& done : echoes) EXPECT_TRUE(done.get());
+    }
 }
 
 TEST(MihomoMieru, UdpUnderlay) {

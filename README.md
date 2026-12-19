@@ -69,7 +69,7 @@ VMess 另有 `network: mkcp`（或 `kcp`）：按 mihomo 的 `transport/mkcp` �
 
 `reuse-settings` 在三种 HTTP 版本上都可以跨拨号复用，支持 `max-concurrency`、`max-connections`、`c-max-reuse-times`、`h-max-request-times` 和 `h-max-reusable-secs`。和 mihomo 一样，按隧道借用次数而非每个 POST 计请求额度；独立下行使用自己的池，未覆盖的设置继承上行。连接达到寿命或次数上限后停止接收新拨号，不中断已有隧道；当前不会按 `h-keep-alive-period` 主动发后台 PING。
 GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
-TrustTunnel 默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道分帧传输。HTTP/2 的 TCP 和 UDP CONNECT 共享出站连接池：优先复用活跃流最少的连接，默认最多 8 条连接、达到 5 条活跃流时可扩容；支持 `max-connections`、`min-streams`、`max-streams` 和 `health-check`（7 秒间隔的认证 `_check`）。空闲连接 30 秒后回收，连接池按实际可用的 HTTP/2 连接计数，达到对端流上限时等待。HTTP/3 仍为每次 TCP 拨号和每个 UDP 关联单独建连，不支持连接池和健康检查；不使用 ICMP 隧道。
+TrustTunnel 默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道分帧传输。两种 HTTP 版本的 TCP 和 UDP CONNECT 都共享各自的出站连接池：优先复用活跃流最少的连接，默认最多 8 条连接、达到 5 条活跃流时可扩容；支持 `max-connections`、`min-streams`、`max-streams` 和 `health-check`（7 秒间隔的认证 `_check`）。不活跃的连接 30 秒后回收，达到对端流上限时等待。不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
 VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。VMess 的 `tlsmirror-opts` 与 `network: mekya` 尚未实现。
 
@@ -202,7 +202,7 @@ HTTP mask 支持 `legacy`、`stream`、`poll`、`auto`、`ws`，接受平铺选�
 
 ## Mieru
 
-Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`（每次拨号随机选端口）、`handshake-mode`（`HANDSHAKE_NO_WAIT` 把请求随首包发出）和 `traffic-pattern`（随机数类型与长度、填充上限、低熵编码及掩码旋转，未显式设置的字段按种子推导，与官方实现一致）。每条连接单独建立底层连接，因此 `multiplexing` 只做取值校验。`traffic-pattern` 中的 TCP 分片休眠暂不执行。
+Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`、`handshake-mode`（`HANDSHAKE_NO_WAIT` 把请求随首包发出）和 `traffic-pattern`（随机数类型与长度、填充上限、低熵编码及掩码旋转）。TCP 底层支持 `multiplexing`，按等级在复用现有载体与新建载体之间选择；UDP 底层仍每个会话单独使用载体。`traffic-pattern` 中的 TCP 分片休眠暂不执行。
 
 ## Miu
 
@@ -226,7 +226,8 @@ ShadowQuic 按 mihomo 的 `transport/shadowquic` 实现：QUIC（`quic-versions`
 - TCP 用命令 `0x01`；UDP 默认走 QUIC 数据报（`0x03`），`udp-over-stream: true` 时走单向流（`0x04`）。
 - `up` / `down` 不为空时，与 mihomo 一样在后台协商 Brutal：服务端回复后按协商速率发送，未回复或回复 `auto` 时保持 `congestion-controller` 指定的算法（`cubic`、`new_reno`、`bbr`，默认 cubic）。
 - `keep-alive-interval`（毫秒）、`max-datagram-frame-size`（默认 1400）、`alpn`（默认 `h3`）生效。
-- 与 mihomo 的差异：每次拨号和每个 UDP 关联各用一条 QUIC 连接；`zero-rtt`、`cwnd`、`bbr-profile`、`recv-window*`、`disable-mtu-discovery`、`max-open-streams` 只做解析。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致，否则 v2 连接在约 100 个包后会卡住。
+- 支持 `recv-window-conn`（流级）和 `recv-window`（连接级），自定义值最高 64 MiB。支持 `disable-mtu-discovery`；`max-open-streams` 限制对端发起的单向流（最高 4096），不会开放未使用的对端双向流。
+- 与 mihomo 的差异：每次 TCP 拨号和每个 UDP 关联各用一条 QUIC 连接；`zero-rtt`、`cwnd`、`bbr-profile` 未实现。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致。
 
 ## Masque
 

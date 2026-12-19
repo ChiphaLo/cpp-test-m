@@ -9,8 +9,8 @@
 // where addresses are IPv6, or IPv4 in the last four bytes of zeros, and
 // the length counts everything after itself.
 //
-// H2 pools connections (max-connections, min-streams, max-streams) and
-// optionally sends _check. H3 currently uses one connection per association.
+// H2 and H3 pool connections (max-connections, min-streams, max-streams)
+// and optionally send authenticated _check requests.
 #include "proxy/protocols.hpp"
 
 #include <arpa/inet.h>
@@ -24,7 +24,7 @@
 #include "proxy/transport.hpp"
 #include "proxy/trusttunnel_h2.hpp"
 #ifdef MIAOSPEED_HAVE_QUIC
-#include "proxy/h3_tunnel.hpp"
+#include "proxy/trusttunnel_h3.hpp"
 #endif
 
 #ifndef MIAOSPEED_VERSION_STRING
@@ -72,7 +72,8 @@ public:
     explicit Packets(StreamPtr s) : s_(std::move(s)) {}
 
     void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
-        if (!s_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
+        if (closed_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
+        if (n > 65535) fail("trusttunnel: UDP datagram too large");
         std::string ip = to.host;
         if (ip.size() > 2 && ip.front() == '[') ip = ip.substr(1, ip.size() - 2);
         if (!net::is_ip_literal(ip)) {
@@ -93,26 +94,41 @@ public:
     }
 
     std::size_t recv_from(void* buf, std::size_t n, net::Endpoint& from, Deadline dl) override {
-        if (!s_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
-        char header[4 + kAddressHeader];
-        s_->read_exact(header, sizeof header, dl);
-        const auto length = be32(header);
+        std::lock_guard lock(read_mu_);
+        if (closed_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
+        // The datagram may span several HTTP DATA frames. A timeout does
+        // not discard a header or payload prefix already read.
+        fill(4, dl);
+        const auto length = be32(rx_.data());
         if (length < kAddressHeader || length - kAddressHeader > (1u << 20))
             fail("trusttunnel: invalid udp length: " + std::to_string(length));
-        std::string payload(length - kAddressHeader, '\0');
-        if (!payload.empty()) s_->read_exact(payload.data(), payload.size(), dl);
-        from.host = unpadded_ip(header + 4);
-        from.port = be16(header + 4 + 16);
-        return payload.copy(static_cast<char*>(buf), n);
+        fill(4 + length, dl);
+        from.host = unpadded_ip(rx_.data() + 4);
+        from.port = be16(rx_.data() + 4 + 16);
+        const auto copied = rx_.copy(static_cast<char*>(buf), std::min(n, static_cast<std::size_t>(length - kAddressHeader)),
+                                     4 + kAddressHeader);
+        rx_.clear();
+        return copied;
     }
 
     void close() override {
-        if (s_) s_->close();
-        s_.reset();
+        if (!closed_.exchange(true)) s_->close();
     }
+    void interrupt() override { s_->interrupt(); }
 
 private:
+    void fill(std::size_t end, Deadline dl) {
+        while (rx_.size() < end) {
+            char buf[8192];
+            const auto got = s_->read_some(buf, std::min(sizeof buf, end - rx_.size()), dl);
+            if (!got) throw NetError(NetError::Kind::Closed, "trusttunnel: closed UDP stream");
+            rx_.append(buf, got);
+        }
+    }
     StreamPtr s_;
+    std::string rx_;
+    std::atomic<bool> closed_{false};
+    std::mutex read_mu_;
 };
 
 class TrustTunnelOutbound final : public Outbound {
@@ -136,6 +152,7 @@ public:
     std::unique_ptr<trusttunnel::H2Pool> h2_pool;
 #ifdef MIAOSPEED_HAVE_QUIC
     std::unique_ptr<QuicOptions> quic_options;
+    std::unique_ptr<trusttunnel::H3Pool> h3_pool;
 #endif
 
 private:
@@ -144,17 +161,10 @@ private:
     StreamPtr open(const std::string& authority, const std::string& user_agent, Deadline dl) {
 #ifdef MIAOSPEED_HAVE_QUIC
         if (quic) {
-            auto q = quic_connect(opts, *quic_options, dl);
-            h3::open_control(*q, {}, dl);
-            auto s = q->open_bidi(dl);
-            s->write_all(h3::frame(h3::kFrameHeaders, h3::literal_headers({{":method", "CONNECT"},
-                                                                           {":authority", authority},
-                                                                           {"user-agent", user_agent},
-                                                                           {"proxy-authorization", auth()}})),
-                         dl);
-            const int status = h3::read_status(*s, dl);
-            if (status != 200) fail("unexpected status code: " + std::to_string(status));
-            return h3::data_stream(std::move(q), std::move(s));
+            return h3_pool->open(authority, user_agent, dl, [&] {
+                auto q = quic_connect(opts, *quic_options, dl);
+                return std::make_shared<trusttunnel::H3Session>(std::move(q), runtime_platform(), auth(), health_check, dl);
+            });
         }
 #endif
         return h2_pool->open(authority, user_agent, dl, [&] {
@@ -195,6 +205,8 @@ OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
 #ifdef MIAOSPEED_HAVE_QUIC
             outbound->quic_options = std::make_unique<QuicOptions>(o);
             outbound->quic_options->alpn = alpn;
+            outbound->quic_options->incremental_uni = true;
+            outbound->h3_pool = std::make_unique<trusttunnel::H3Pool>(o);
             const auto cc = o.str("congestion-controller");
             outbound->quic_options->congestion =
                 cc == "new_reno" ? "reno" : cc == "bbr" || cc == "bbr_meta_v1" || cc == "bbr_meta_v2" ? "bbr" : "cubic";

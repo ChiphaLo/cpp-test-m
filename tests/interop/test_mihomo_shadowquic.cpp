@@ -51,6 +51,10 @@ void run(const std::string& server_extra, const std::string& client_extra) {
 
 TEST(MihomoShadowQuic, V1Datagram) { run("", ""); }
 TEST(MihomoShadowQuic, V1UdpOverStream) { run("", ", udp-over-stream: true"); }
+TEST(MihomoShadowQuic, FixedSmallReceiveWindows) {
+    run("", ", udp-over-stream: true, recv-window-conn: 8192, recv-window: 32768, max-open-streams: 1, "
+            "disable-mtu-discovery: true");
+}
 TEST(MihomoShadowQuic, V2Datagram) { run(", quic-versions: [v2]", ", quic-versions: [v2]"); }
 TEST(MihomoShadowQuic, V2UdpOverStream) {
     run(", quic-versions: [v2]", ", quic-versions: [v2], udp-over-stream: true");
