@@ -33,6 +33,8 @@ public:
     virtual std::string take_unconsumed() = 0;
     // The stream below TLS (still owned by this object).
     virtual Stream& inner() = 0;
+    // The server's certificate chain as sent, leaf first (DER).
+    virtual std::vector<std::string> peer_certificates() const { return {}; }
 };
 
 // Performs the handshake (bounded by `dl`) and returns the TLS stream that

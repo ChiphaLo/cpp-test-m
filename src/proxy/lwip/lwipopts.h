@@ -70,6 +70,13 @@
 #define TCP_LISTEN_BACKLOG 0
 #define LWIP_TCP_KEEPALIVE 0
 #define TCP_MSL 10000UL
+/* lwIP counts RTOs in slow-timer ticks (2 * TCP_TMR_INTERVAL). The default
+   250 ms timer makes the retransmission timeout at least about a second,
+   and three seconds until enough RTT samples arrive, which stalls a fast
+   tunnel for seconds after a burst loss. Use 100 ms ticks and RFC 6298's
+   one-second initial RTO, as other userspace stacks do. */
+#define TCP_TMR_INTERVAL 50
+#define LWIP_TCP_RTO_TIME 1000
 #define LWIP_RANDOMIZE_INITIAL_LOCAL_PORTS 1
 
 /* WireGuard authenticates every packet; skip the checksum checks. */

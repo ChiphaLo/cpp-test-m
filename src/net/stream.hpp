@@ -47,6 +47,10 @@ public:
     virtual void close() = 0;
     // Address of the remote peer as seen by this hop ("ip:port"), if known.
     virtual std::string remote_address() const { return {}; }
+    // Safe from any thread: makes a read that is waiting now, or the next
+    // read, end early with a Timeout error ("interrupted") instead of data.
+    // Streams that cannot do this ignore it.
+    virtual void interrupt() {}
 
     void write_all(const std::string& s, Deadline dl) { write_all(s.data(), s.size(), dl); }
     // Reads exactly n bytes or throws.
@@ -71,6 +75,8 @@ public:
     virtual void close() = 0;
     // Local address as seen by the peer side of this hop.
     virtual Endpoint local_endpoint() const { return {}; }
+    // As Stream::interrupt, for recv_from.
+    virtual void interrupt() {}
 };
 using PacketConnPtr = std::unique_ptr<PacketConn>;
 

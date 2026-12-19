@@ -157,8 +157,10 @@ public:
         p.max_idle_timeout = 60 * NGTCP2_SECONDS;
         p.active_connection_id_limit = 4;
         ngtcp2_cid dcid{}, scid{};
-        dcid.datalen = scid.datalen = 12;
-        if (RAND_bytes(dcid.data, 12) != 1 || RAND_bytes(scid.data, 12) != 1) fail("quic: random CID failed");
+        const auto cid = std::clamp<std::size_t>(options_.cid_length, 8, NGTCP2_MAX_CIDLEN);
+        dcid.datalen = scid.datalen = cid;
+        if (RAND_bytes(dcid.data, static_cast<int>(cid)) != 1 || RAND_bytes(scid.data, static_cast<int>(cid)) != 1)
+            fail("quic: random CID failed");
         const auto cb = callbacks(options_.jls);
         const std::uint32_t version = options_.version == 2 ? NGTCP2_PROTO_VER_V2 : NGTCP2_PROTO_VER_V1;
         check(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_.path, version, &cb, &settings, &p, nullptr, this));
@@ -169,6 +171,7 @@ public:
             if (jls_->alpn().empty()) fail("quic: no ALPN negotiated");
         } else {
             net::check_tls_pin(ssl_, options_.pin);
+            if (options_.after_handshake) options_.after_handshake(ssl_);
             const unsigned char* alpn;
             unsigned int len;
             SSL_get0_alpn_selected(ssl_, &alpn, &len);
@@ -239,6 +242,11 @@ public:
         auto packet = std::move(datagrams_.front());
         datagrams_.pop_front();
         return packet;
+    }
+    void wake() override { udp_.conn->interrupt(); }
+    std::int64_t stream_id(net::Stream& stream) const override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        return s ? s->id() : -1;
     }
     void poll(Deadline dl) override {
         ready(dl);
@@ -341,6 +349,7 @@ private:
         }
         if (wire.empty() || wire.size() > 65535 || SSL_set_alpn_protos(ssl_, bytes(wire), wire.size()))
             fail("quic: invalid ALPN list");
+        if (options_.before_handshake) options_.before_handshake(ssl_);
     }
 
     static ngtcp2_callbacks callbacks(bool jls);

@@ -35,6 +35,8 @@ jobs:
         run: scripts/build_miuserver.sh "$RUNNER_TEMP/miuserver"
       - name: Build the XHTTP HTTP/3 interop server
         run: scripts/build_xhttph3server.sh "$RUNNER_TEMP/xhttph3server"
+      - name: Build the MASQUE interop server
+        run: scripts/build_masqueserver.sh "$RUNNER_TEMP/masqueserver"
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -51,5 +53,6 @@ jobs:
           MIAOSPEED_TEST_WGSERVER: ${{ runner.temp }}/wgserver
           MIAOSPEED_TEST_MIUSERVER: ${{ runner.temp }}/miuserver
           MIAOSPEED_TEST_XHTTPH3: ${{ runner.temp }}/xhttph3server
+          MIAOSPEED_TEST_MASQUE: ${{ runner.temp }}/masqueserver
           MIAOSPEED_TEST_OPENVPN: /usr/sbin/openvpn
         run: ctest --test-dir build --output-on-failure -L interop -j4

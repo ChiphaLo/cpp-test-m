@@ -209,6 +209,21 @@ public:
         return out;
     }
     Stream& inner() override { return *inner_; }
+    void interrupt() override { inner_->interrupt(); }
+    std::vector<std::string> peer_certificates() const override {
+        std::vector<std::string> out;
+        STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl_);
+        for (int i = 0; chain && i < sk_X509_num(chain); ++i) {
+            X509* cert = sk_X509_value(chain, i);
+            const int len = i2d_X509(cert, nullptr);
+            if (len <= 0) continue;
+            std::string der(static_cast<std::size_t>(len), '\0');
+            auto* p = reinterpret_cast<unsigned char*>(der.data());
+            i2d_X509(cert, &p);
+            out.push_back(std::move(der));
+        }
+        return out;
+    }
 
 private:
     void load_client_cert(const std::string& cert, const std::string& key) {

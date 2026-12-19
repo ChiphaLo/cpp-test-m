@@ -39,6 +39,12 @@ struct QuicOptions {
     // Server-initiated unidirectional streams are read as they arrive
     // through accept_uni_stream() instead of whole through recv_uni().
     bool incremental_uni = false;
+    // Masque: called with the SSL* before the handshake (client
+    // certificate, verification mode) and after it (pinned server key;
+    // throw to fail the connection).
+    std::function<void(void* ssl)> before_handshake, after_handshake;
+    // Length of the connection IDs this client chooses.
+    std::size_t cid_length = 12;
 };
 
 unsigned quic_uint_option(const Opts& o, const char* key);
@@ -65,6 +71,11 @@ public:
     // Bytes a read on this stream returns without waiting; SIZE_MAX once the
     // stream has ended, so that the read returns 0 or throws at once.
     virtual std::size_t buffered(net::Stream&) const { return 0; }
+    // Safe from any thread: ends a poll() that is waiting now, or the next
+    // one, early with a timeout.
+    virtual void wake() {}
+    // The QUIC stream ID of a stream from open_bidi or accept_uni_stream.
+    virtual std::int64_t stream_id(net::Stream&) const { return -1; }
     // FIN on a stream from open_bidi, after everything written so far.
     virtual void finish_stream(net::Stream&, Deadline) { fail("quic: cannot finish this stream"); }
     // Cancels both directions of a stream from open_bidi (best effort).

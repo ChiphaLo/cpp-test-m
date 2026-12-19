@@ -154,6 +154,7 @@ public:
     }
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "read: interrupted");
         error_code rec = asio::error::would_block;
         std::size_t got = 0;
         sock_.async_read_some(asio::buffer(buf, n), [&](const error_code& e, std::size_t k) {
@@ -161,10 +162,15 @@ public:
             got = k;
         });
         error_code ig;
-        if (!run_until(ioc_, dl, [&] { sock_.cancel(ig); })) {
+        reading_ = true;
+        const bool done = run_until(ioc_, dl, [&] { sock_.cancel(ig); });
+        reading_ = false;
+        if (!done) {
             if (got > 0) return got;
             throw NetError(NetError::Kind::Timeout, "read: i/o timeout");
         }
+        if (rec == asio::error::operation_aborted && !got && interrupted_.exchange(false))
+            throw NetError(NetError::Kind::Timeout, "read: interrupted");
         if (rec == asio::error::eof) return got;
         if (rec) throw NetError(kind_of(rec), "read: " + rec.message());
         return got;
@@ -187,12 +193,24 @@ public:
 
     std::string remote_address() const override { return remote_; }
 
+    // The handler runs on the thread that runs ioc_, so it sees reading_ as
+    // that thread left it; a write in progress is never cancelled.
+    void interrupt() override {
+        interrupted_ = true;
+        asio::post(ioc_, [this] {
+            error_code ig;
+            if (reading_) sock_.cancel(ig);
+        });
+    }
+
     ~TcpStream() override { close(); }
 
 private:
     asio::io_context ioc_{1};
     tcp::socket sock_;
     std::string remote_;
+    std::atomic<bool> interrupted_{false};
+    bool reading_ = false;
 };
 
 class UdpConn final : public PacketConn {
@@ -228,6 +246,7 @@ public:
     }
 
     std::size_t recv_from(void* buf, std::size_t n, Endpoint& from, Deadline dl) override {
+        if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "udp read: interrupted");
         udp::endpoint sender;
         error_code rec = asio::error::would_block;
         std::size_t got = 0;
@@ -239,8 +258,12 @@ public:
         // A receive may win the race with cancel(). run_until drains the
         // completion handler in either case. Never discard a packet that
         // already left the socket queue when a short QUIC timer fired.
-        if (!run_until(ioc_, dl, [&] { sock_.cancel(ig); }) && rec)
-            throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
+        reading_ = true;
+        const bool done = run_until(ioc_, dl, [&] { sock_.cancel(ig); });
+        reading_ = false;
+        if (!done && rec) throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
+        if (rec == asio::error::operation_aborted && interrupted_.exchange(false))
+            throw NetError(NetError::Kind::Timeout, "udp read: interrupted");
         if (rec) throw NetError(kind_of(rec), "udp read: " + rec.message());
         auto a = sender.address();
         if (a.is_v6() && a.to_v6().is_v4_mapped()) a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
@@ -260,10 +283,20 @@ public:
         return {ep.address().to_string(), ep.port()};
     }
 
+    void interrupt() override {
+        interrupted_ = true;
+        asio::post(ioc_, [this] {
+            error_code ig;
+            if (reading_) sock_.cancel(ig);
+        });
+    }
+
 private:
     asio::io_context ioc_{1};
     udp::socket sock_;
     bool v6_ = false;
+    std::atomic<bool> interrupted_{false};
+    bool reading_ = false;
 };
 
 }  // namespace

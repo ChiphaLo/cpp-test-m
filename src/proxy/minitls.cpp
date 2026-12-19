@@ -242,6 +242,8 @@ public:
     std::string remote_address() const override { return inner_->remote_address(); }
     std::string negotiated_alpn() const override { return alpn_; }
     net::Stream& inner() override { return *inner_; }
+    void interrupt() override { inner_->interrupt(); }
+    std::vector<std::string> peer_certificates() const override { return peer_chain_; }
     std::string take_unconsumed() override {
         // Vision may switch to the inner stream partway through a read.
         Bytes o = plain_.substr(plain_pos_);
@@ -570,6 +572,7 @@ private:
                     chain.emplace_back(cert);
                     list.bytes(list.u16());
                 }
+                for (const auto& c : chain) peer_chain_.emplace_back(c.begin(), c.end());
                 // A JLS-authenticated server sends a camouflage certificate.
                 if (!jls_ok_) check_chain(chain);
             } else if (type == 15) {  // CertificateVerify
@@ -784,6 +787,7 @@ private:
     }
 
     net::StreamPtr inner_;
+    std::vector<std::string> peer_chain_;
     MiniTlsOptions opt_;
     Bytes session_id_, server_random_;
     bool jls_ok_ = false;

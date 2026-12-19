@@ -210,10 +210,22 @@ ShadowQuic 按 mihomo 的 `transport/shadowquic` 实现：QUIC（`quic-versions`
 - `keep-alive-interval`（毫秒）、`max-datagram-frame-size`（默认 1400）、`alpn`（默认 `h3`）生效。
 - 与 mihomo 的差异：每次拨号和每个 UDP 关联各用一条 QUIC 连接；`zero-rtt`、`cwnd`、`bbr-profile`、`recv-window*`、`disable-mtu-discovery`、`max-open-streams` 只做解析。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致，否则 v2 连接在约 100 个包后会卡住。
 
+## Masque
+
+Masque 按 mihomo 的 `transport/masque` 实现 Cloudflare WARP 的 MASQUE 接入：客户端用 `private-key` 的 ECDSA 密钥出示一张自签名证书，服务端证书必须带 `public-key` 指定的公钥（不校验证书链，`skip-cert-verify: true` 时连公钥也不校验）。`sni` 默认为 `consumer-masque.cloudflareclient.com`，`uri` 默认为 `https://cloudflareaccess.com`。
+
+- `network` 留空或为 `h3`：HTTP/3 扩展 CONNECT（`:protocol cf-connect-ip`），先通告全部路由，IP 包放在上下文 ID 为 0 的 HTTP 数据报里。
+- `network: h2`：TCP 上 TLS 的 HTTP/2 CONNECT（`cf-connect-proto: cf-connect-ip`），IP 包放在类型 0 的 DATAGRAM capsule 里。
+- `network: h3-l4proxy`：每次拨号对 `consumer-masque-proxy.cloudflareclient.com` 发一个普通 HTTP/3 CONNECT，不支持 UDP。
+- 前两种模式下，隧道内的 TCP、UDP 由内置 lwIP 协议栈承载（`ip` / `ipv6` 为本端地址，`mtu` 默认 1280，并按 QUIC 数据报能装下的大小取小）；与 mihomo 一样一条隧道供所有拨号共用，断开后下次拨号重建。`remote-dns-resolve` 与 `dns` 生效。
+- QUIC 数据报不重传，quic-go 服务端也只为应用排队 128 个，lwIP 又不做发送节奏控制，因此 HTTP/3 隧道每毫秒最多发 32 个包，避免突发丢包让 TCP 等待重传超时。
+- `ip-stack` 只校验取值；`cwnd`、`bbr-profile` 只做解析，`congestion-controller` 取 `cubic`、`new_reno`、`bbr`。
+
+mihomo 没有 MASQUE 服务端，互通测试用 `tests/interop/masqueserver`：它在 mihomo 所用的 connect-ip-go、quic-go 与 mipstack 上实现了这三种模式，也已用 mihomo 自己的 Masque 客户端验证过。
+
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 Masque，列在
-[`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
+运行时不需要外部 mihomo 进程，mihomo 支持的代理协议均已原生实现。
 
 插件方面，Shadowsocks 与 Snell 的 `restls`、Shadowsocks 的 `kcptun` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 
@@ -249,6 +261,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_quic.cpp` 使用回环 UDP 转发器检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
 - `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器（Go crypto/tls 服务端）测试 Trojan、VLESS WebSocket、AnyTLS 上的 ECH，以及服务端不持有密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 3.5 自带的 HPKE 校验本项目的 HPKE 实现。
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
+- `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。
