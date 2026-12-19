@@ -54,7 +54,7 @@
 | sing-quic `hysteria2/congestion` | `src/proxy/brutal.{h,c}` | Brutal 的丢包补偿、拥塞窗口与发送调度，使用锁定版 ngtcp2 的内部回调 |
 | mihomo `adapter/outbound/tuic.go`、`transport/tuic/{v4,v5}` | `src/proxy/tuic.{hpp,cpp}` | v4 令牌、v5 TLS exporter、TCP、native / quic UDP 中继与 UoT |
 | mihomo `adapter/outbound/mieru.go`、mieru `pkg/protocol`、`pkg/cipher`、`apis/trafficpattern` | `src/proxy/mieru.{hpp,cpp}` | PBKDF2 时间窗密钥、XChaCha20-Poly1305 隐式与无状态随机数、用户提示、会话与数据段元数据、填充、低熵编码、流量模式推导，TCP 底层与带重传的 UDP 底层，NO_WAIT 握手与 UDP ASSOCIATE 分帧 |
-| mihomo `adapter/outbound/miu.go`、`transport/miu` | `src/proxy/miu.{hpp,cpp}` | PSK 令牌与认证头、设置帧、OPEN/DATA/END/RESET 帧、AnyTLS 格式的填充方案与按记录切分、服务端设置与填充更新、UoT v2；不做通道池，声明 raw=0 |
+| mihomo `adapter/outbound/miu.go`、`transport/miu` | `src/proxy/miu.{hpp,cpp}` | PSK 令牌与认证头、设置帧、OPEN/DATA/END/RESET 帧、AnyTLS 格式的填充方案与按记录切分、服务端设置与填充更新、TCP 空闲通道复用；UoT v2 使用专用通道，不做后台预热，声明 raw=0 |
 | mihomo `adapter/outbound/openvpn.go`、`transport/openvpn` | `src/proxy/openvpn.{hpp,cpp}`、`lzo.{hpp,cpp}`、`netstack.{hpp,cpp}` | 配置校验、可靠控制通道（重传、确认、乱序缓冲）、tls-auth / tls-crypt / tls-crypt-v2、内存 BIO 上的 TLS、key method 2 与 TLS 1.0 PRF、PUSH_REPLY 与密码协商、AEAD 与 CBC+HMAC 数据通道、P_DATA_V1/V2、comp-lzo 分帧与 LZO1X 解压、保活、服务端重协商；不主动发起重协商 |
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
 | mihomo `adapter/outbound/shadowquic.go`、`transport/shadowquic`、metacubex/jls-quic-go | `src/proxy/shadowquic.cpp`、`quic_jls.{hpp,cpp}`、`quic.cpp` | QUIC v1/v2 内的 JLS TLS 1.3 客户端（跳过伪装证书、校验服务端 Finished）、TCP 命令、数据报与单向流两种 UDP、Brutal 扩展协商、quic-go 的 v2 换密钥标签 |

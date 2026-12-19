@@ -200,7 +200,9 @@ Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底�
 
 ## Miu
 
-Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道，先发 PSK 的 SHA-256 令牌、填充和设置帧，再用 OPEN、DATA、END 帧承载一条流；上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新填充方案对之后的包生效。`udp: true` 时 UDP 走 UoT v2。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。与 mihomo 的差异：每次拨号单独建立通道、流结束即关闭，不做通道池，因此 `idle-session-timeout` 与 `min-idle-session` 不起作用；客户端声明 `raw=0`，不使用在外层 TLS 之外直传内层 TLS 1.3 数据的 raw 段，服务端据此全程走外层 TLS。
+Miu 按 mihomo 的 `transport/miu` 实现。每条 TLS 1.3 通道先发 PSK 的 SHA-256 令牌、填充和设置帧；同一时刻只用 OPEN、DATA、END 帧承载一条流，上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新方案会继续生效。`udp: true` 时 UDP 走专用通道上的 UoT v2。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。
+
+TCP 在双方完成 END 交换后复用通道；流提前关闭时先发 RESET，只在限定时间内收到 END 才回收。每个出站保留最多 32 条空闲通道，使用时清理过期项；`idle-session-timeout` 默认 30 秒，最近回收的 4 条保暖至少 120 秒，也受服务端公布的空闲时限约束。不会按 `min-idle-session` 在后台预建连接。客户端声明 `raw=0`，不在外层 TLS 之外直传 raw 数据。
 
 ## sing-mux（`smux`）
 
@@ -296,7 +298,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_tls_modes.cpp` 对 mihomo 带 `shadow-tls`、`res-tls`、`jls-config` 的 Trojan、VMess、VLESS 监听器测试三种 TLS 替换（tcp、ws、grpc），以及互斥检查与 Vision 的限制。
 - `tests/interop/test_mihomo_mkcp.cpp` 对 mihomo 带 `mkcp-config` 的 VMess 监听器测试 mKCP：默认参数、seed 与六种伪装头、调参与拥塞控制、mKCP 上的 TLS，以及配置错误。
 - `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
-- `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
+- `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、END / RESET 后复用同一 TLS 通道、空闲通道断开后重连和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。
 - `tests/data/sign_vectors.json` 由上游 Go 代码生成，单元测试逐字节比对签名载荷和签名结果。
 - 端到端测试在本机启动真实的 ws / wss 服务与反向连接，运行签名请求并检查每个字段。

@@ -3,6 +3,8 @@
 // MIAOSPEED_TEST_MIUSERVER=/path/to/miuserver). mihomo has no Miu listener.
 // The server declares raw=1 by default; this client declares raw=0, so the
 // lane stays inside the outer TLS.
+#include <future>
+
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -75,6 +77,12 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return false;
+    }
+    std::size_t accepts() const {
+        const auto log = log_text();
+        std::size_t count = 0;
+        for (std::size_t pos = 0; (pos = log.find(" ACCEPT", pos)) != std::string::npos; ++pos) ++count;
+        return count;
     }
     std::string client(const std::string& extra = "", const std::string& psk = kPsk) const {
         return "{name: m, type: miu, server: 127.0.0.1, port: " + port_ + ", psk: '" + psk +
@@ -222,7 +230,59 @@ TEST(MiuInterop, AbortSendsReset) {
     }
     s->close();
     EXPECT_TRUE(srv.wait_log("CLOSE tcp 127.0.0.1:" + std::to_string(source.port()))) << srv.log_text();
+    // RESET, including a partially consumed DATA frame, must be drained
+    // before opening another target over this exact same TLS connection.
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 4096);
+    EXPECT_EQ(srv.accepts(), 1u) << srv.log_text();
     EXPECT_EQ(srv.log_text().find("LANE"), std::string::npos) << srv.log_text();
+}
+
+TEST(MiuInterop, ReusesLaneAfterEnd) {
+    REQUIRE_MIU();
+    MiuServer srv({"-psk", kPsk, "-padding", "stop=3;0=30-30;1=73-73;2=117-117"});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    auto ob = make(srv.client());
+    ASSERT_TRUE(ob);
+    testsupport::TestServer banner([](ms::net::Stream& s) { s.write_all(std::string("first"), ms::net::after_ms(5000)); });
+    auto s = ob->dial("127.0.0.1", banner.port(), ms::net::after_ms(5000));
+    EXPECT_EQ(s->read_all(ms::net::after_ms(5000)), "first");
+    s->close();  // Send uplink END and return the synchronized lane.
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 4096);
+    EXPECT_EQ(srv.accepts(), 1u) << srv.log_text();
+}
+
+TEST(MiuInterop, ReplacesClosedIdleLaneBeforeOpen) {
+    REQUIRE_MIU();
+    MiuServer srv({"-psk", kPsk, "-lane-lifetime", "2s"});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    auto ob = make(srv.client());
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 4096);
+    ASSERT_TRUE(srv.wait_log("DISCONNECT")) << srv.log_text();
+    interop::check_tcp_echo(*ob, echo->port(), 4096);
+    EXPECT_EQ(srv.accepts(), 2u) << srv.log_text();
+}
+
+TEST(MiuInterop, WaitingReadAllowsWrite) {
+    REQUIRE_MIU();
+    MiuServer srv({"-psk", kPsk});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    auto ob = make(srv.client());
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    auto s = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+    auto read = std::async(std::launch::async, [&] {
+        char c;
+        s->read_exact(&c, 1, ms::net::after_ms(5000));
+        return c;
+    });
+    ASSERT_TRUE(srv.wait_log("ACCESS", 1000)) << srv.log_text();
+    s->write_all("!", 1, ms::net::after_ms(2000));
+    EXPECT_EQ(read.get(), '!');
+    s->close();
 }
 
 TEST(MiuInterop, WrongPskFails) {

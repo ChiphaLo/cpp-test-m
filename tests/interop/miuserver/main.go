@@ -49,6 +49,7 @@ func main() {
 	psk := flag.String("psk", "", "pre-shared key")
 	padding := flag.String("padding", "", `padding scheme, lines separated by "\n" or ";"`)
 	noRaw := flag.Bool("no-raw", false, "declare raw=0")
+	laneLifetime := flag.Duration("lane-lifetime", 0, "close each accepted test lane after this duration")
 	flag.Parse()
 	log.SetOutput(os.Stderr)
 
@@ -80,7 +81,13 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		log.Print("ACCEPT")
 		go func() {
+			defer log.Print("DISCONNECT")
+			if *laneLifetime > 0 {
+				t := time.AfterFunc(*laneLifetime, func() { c.Close() })
+				defer t.Stop()
+			}
 			if err := srv.Serve(context.Background(), tls.Server(c, cfg)); err != nil {
 				log.Printf("LANE %v", err)
 			}
