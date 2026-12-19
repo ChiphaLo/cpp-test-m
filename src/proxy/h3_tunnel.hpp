@@ -21,8 +21,4 @@ std::string literal_headers(const std::vector<std::pair<std::string, std::string
 void open_control(QuicSession& q, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& settings, Deadline dl);
 // Reads frames up to the final response HEADERS and returns its :status.
 int read_status(net::Stream& s, Deadline dl);
-// A request stream after a successful CONNECT, as a byte stream of DATA
-// frame payloads. Closing it closes the QUIC connection.
-StreamPtr data_stream(QuicPtr q, StreamPtr s);
-
 }  // namespace ms::proxy::h3

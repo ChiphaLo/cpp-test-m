@@ -36,55 +36,6 @@ std::uint64_t read_varint(net::Stream& s, Deadline dl, bool& eof) {
     return v;
 }
 
-class DataStream final : public net::Stream {
-public:
-    DataStream(QuicPtr q, StreamPtr s) : q_(std::move(q)), s_(std::move(s)) {}
-    ~DataStream() override { DataStream::close(); }
-    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
-        if (!q_) throw NetError(NetError::Kind::Closed, "h3: stream closed");
-        if (!n) return 0;
-        while (left_ == 0) {
-            bool eof = false;
-            const auto type = read_varint(*s_, dl, eof);
-            if (eof) return 0;
-            const auto len = read_varint(*s_, dl, eof);
-            if (eof) fail("h3: truncated frame");
-            if (type == kFrameData) {
-                left_ = len;
-                continue;
-            }
-            for (std::uint64_t skip = len; skip;) {  // trailers, unknown frames
-                char chunk[4096];
-                const auto k =
-                    s_->read_some(chunk, static_cast<std::size_t>(std::min<std::uint64_t>(skip, sizeof chunk)), dl);
-                if (!k) fail("h3: truncated frame");
-                skip -= k;
-            }
-        }
-        const auto k = s_->read_some(buf, static_cast<std::size_t>(std::min<std::uint64_t>(n, left_)), dl);
-        if (!k) fail("h3: truncated DATA frame");
-        left_ -= k;
-        return k;
-    }
-    void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        if (!q_) throw NetError(NetError::Kind::Closed, "h3: stream closed");
-        if (!n) return;
-        s_->write_all(frame(kFrameData, {static_cast<const char*>(buf), n}), dl);
-    }
-    void close() override {
-        if (!q_) return;
-        q_->close();
-        s_->close();
-        q_.reset();
-    }
-    std::string remote_address() const override { return s_ ? s_->remote_address() : std::string(); }
-
-private:
-    QuicPtr q_;
-    StreamPtr s_;
-    std::uint64_t left_ = 0;
-};
-
 }  // namespace
 
 std::string frame(std::uint64_t type, std::string_view payload) {
@@ -131,7 +82,5 @@ int read_status(net::Stream& s, Deadline dl) {
         if (status >= 200) return status;
     }
 }
-
-StreamPtr data_stream(QuicPtr q, StreamPtr s) { return std::make_unique<DataStream>(std::move(q), std::move(s)); }
 
 }  // namespace ms::proxy::h3

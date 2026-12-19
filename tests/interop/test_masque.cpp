@@ -175,11 +175,41 @@ TEST(MasqueInterop, Http3L4Proxy) {
     auto e = interop::echo_server();
     try {
         tcp_echo(*ob, "127.0.0.1", e->port(), 500000);
-        // A host name is resolved by the server; "localhost" may resolve to ::1 there,
-        // where the echo server does not listen, so only the address form is used.
     } catch (const std::exception& ex) {
         ADD_FAILURE() << ex.what() << "\n" << srv.log_text();
     }
+}
+
+TEST(MasqueInterop, Http3L4ProxyReusesQuicAcrossStreams) {
+    NEED_SERVER();
+    auto ob = make(srv.client("network: h3-l4proxy"));
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    const auto dl = ms::net::after_ms(8000);
+    auto first = ob->dial("127.0.0.1", echo->port(), dl);
+    auto second = ob->dial("127.0.0.1", echo->port(), dl);
+    auto roundtrip = [&](ms::net::Stream& stream, const std::string& msg) {
+        stream.write_all(msg, dl);
+        std::string back(msg.size(), '\0');
+        stream.read_exact(back.data(), back.size(), dl);
+        EXPECT_EQ(back, msg);
+    };
+    roundtrip(*first, "first");
+    roundtrip(*second, "second");
+    try {
+        ob->dial("127.0.0.1", 0, dl);
+        ADD_FAILURE() << "CONNECT to port zero unexpectedly succeeded";
+    } catch (const ms::net::NetError& e) {
+        EXPECT_NE(std::string(e.what()).find("502"), std::string::npos) << e.what();
+    }
+    first->close();
+    roundtrip(*second, "surviving stream");
+    tcp_echo(*ob, "127.0.0.1", echo->port(), 1024);
+    const auto log = srv.log_text();
+    const std::string accept = "QUIC ACCEPT ";
+    const auto at = log.find(accept);
+    ASSERT_NE(at, std::string::npos) << log;
+    EXPECT_EQ(log.find(accept, at + accept.size()), std::string::npos) << log;
 }
 
 TEST(MasqueInterop, WrongServerKeyIsRejected) {

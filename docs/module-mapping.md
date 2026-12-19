@@ -61,7 +61,7 @@
 | mihomo `adapter/outbound/openvpn.go`、`transport/openvpn` | `src/proxy/openvpn.{hpp,cpp}`、`lzo.{hpp,cpp}`、`netstack.{hpp,cpp}` | 配置校验、可靠控制通道（重传、确认、乱序缓冲）、tls-auth / tls-crypt / tls-crypt-v2、内存 BIO 上的 TLS、key method 2 与 TLS 1.0 PRF、PUSH_REPLY 与密码协商、AEAD 与 CBC+HMAC 数据通道、P_DATA_V1/V2、comp-lzo 分帧与 LZO1X 解压、保活、服务端重协商；不主动发起重协商 |
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku*.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码、紧凑下行、KIP 握手、记录层换钥、HTTP mask、HTTP/1.1 keep-alive 池、断链后重开下行、显式 TCP 复用与 UoT；码表洗牌复刻 Go `math/rand` |
 | mihomo `adapter/outbound/shadowquic.go`、`transport/shadowquic`、metacubex/jls-quic-go | `src/proxy/shadowquic.cpp`、`quic_jls.{hpp,cpp}`、`quic.cpp` | QUIC v1/v2、带认证约束的版本协商及 JLS 认证，TCP 和数据报 / 单向流 UDP 跨拨号复用，Brutal 扩展协商、收包窗口、单向流限额与路径 MTU 发现 |
-| mihomo `adapter/outbound/masque.go`、`transport/masque`、metacubex/connect-ip-go | `src/proxy/masque.cpp`、`netstack.cpp`、`quic.cpp` | 固定 ECDSA 公钥的双向认证、HTTP/3 CONNECT-IP（数据报、路由通告、发送节奏）、HTTP/2 capsule 模式、h3-l4proxy 普通 CONNECT；隧道内 TCP/UDP 走 lwIP |
+| mihomo `adapter/outbound/masque.go`、`transport/masque`、metacubex/connect-ip-go | `src/proxy/masque.cpp`、`netstack.cpp`、`quic.cpp` | 固定 ECDSA 公钥的双向认证、HTTP/3 CONNECT-IP（数据报、路由通告、发送节奏）、HTTP/2 capsule 模式、h3-l4proxy 普通 CONNECT 与 QUIC 复用；隧道内 TCP/UDP 走 lwIP |
 | mihomo `adapter/outbound/wireguard.go`、wireguard-go `device`、metacubex/amneziawg-go `device_v1` 与 `device` | `src/proxy/wireguard.cpp`、`netstack.{hpp,cpp}` | Noise IKpsk2 握手、cookie、换钥与保活、多对端按 allowed-ips 选路、reserved；AmneziaWG v1/v1.5/v2 的垃圾包、消息填充、类型范围与 i/j 特征包，v3 的头部保护、随机尾部、内容填充、v3 标签与计时项 |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |

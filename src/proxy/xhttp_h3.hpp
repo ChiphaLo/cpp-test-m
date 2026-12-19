@@ -12,6 +12,10 @@
 #include "proxy/base.hpp"
 #include "proxy/tls.hpp"
 
+namespace ms::proxy {
+struct QuicOptions;
+}
+
 namespace ms::proxy::xhttp::h3 {
 
 struct Head {
@@ -48,5 +52,6 @@ int decode_status(std::string_view section);
 
 std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server, std::uint16_t port,
                                     const TlsConfig& tls, std::chrono::seconds keep_alive, Deadline dl);
+std::shared_ptr<Connection> connect(const Opts& opts, const QuicOptions& quic, Deadline dl);
 
 }  // namespace ms::proxy::xhttp::h3

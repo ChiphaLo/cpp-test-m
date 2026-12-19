@@ -334,10 +334,11 @@ std::string encode_headers(const Head& head) {
         put_prefix(out, 0x00, 7, value.size());
         out += value;
     };
+    const bool plain_connect = head.method == "CONNECT" && head.path.empty();
     literal(":method", head.method);
-    literal(":scheme", "https");
+    if (!plain_connect) literal(":scheme", "https");
     literal(":authority", head.authority);
-    literal(":path", head.path);
+    if (!plain_connect) literal(":path", head.path);
     for (const auto& [k, v] : head.headers) literal(k, v);
     return out;
 }
@@ -381,10 +382,14 @@ std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server,
     const Opts o(n);
     QuicOptions options(o);
     options.alpn = {"h3"};
-    const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(keep_alive);
-    options.keep_alive_ms = static_cast<std::uint64_t>(idle.count());
+    options.keep_alive_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(keep_alive).count());
+    return connect(o, options, dl);
+}
+
+std::shared_ptr<Connection> connect(const Opts& o, const QuicOptions& options, Deadline dl) {
     auto c = std::make_shared<H3Connection>(quic_connect(o, options, dl));
-    c->start(dl, idle);
+    c->start(dl, std::chrono::milliseconds(options.keep_alive_ms));
     return c;
 }
 

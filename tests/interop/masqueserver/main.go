@@ -294,6 +294,10 @@ func main() {
 		EnableDatagrams: true,
 		TLSConfig:       h3conf,
 		QUICConfig:      &quic.Config{EnableDatagrams: true, KeepAlivePeriod: 10 * time.Second},
+		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+			log.Printf("QUIC ACCEPT %s", c.RemoteAddr())
+			return ctx
+		},
 	}
 	go func() { log.Fatal(h3.Serve(udp)) }()
 

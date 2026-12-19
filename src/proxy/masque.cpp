@@ -568,6 +568,24 @@ std::string pick(const std::vector<std::string>& ips, const netstack::Nic& nic) 
 
 class Masque;
 
+class L4Stream final : public net::Stream {
+public:
+    explicit L4Stream(std::unique_ptr<xhttp::h3::Request> request) : request_(std::move(request)) {}
+    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        if (!request_) throw NetError(NetError::Kind::Closed, "masque: L4 stream closed");
+        return n ? request_->read(buf, n, dl) : 0;
+    }
+    void write_all(const void* buf, std::size_t n, Deadline dl) override {
+        if (!request_) throw NetError(NetError::Kind::Closed, "masque: L4 stream closed");
+        if (n) request_->write({static_cast<const char*>(buf), n}, dl);
+    }
+    void close() override { request_.reset(); }
+    std::string remote_address() const override { return request_ ? request_->remote_address() : std::string{}; }
+
+private:
+    std::unique_ptr<xhttp::h3::Request> request_;
+};
+
 class MasquePackets final : public net::PacketConn {
 public:
     MasquePackets(Masque& m, std::shared_ptr<Tunnel> t, net::PacketConnPtr inner)
@@ -733,13 +751,18 @@ private:
         }
         const auto address = ip.find(':') != std::string::npos ? "[" + ip + "]:" + std::to_string(p)
                                                                 : ip + ":" + std::to_string(p);
-        auto q = quic_connect(quic_opts_, *quic_, handshake_deadline(dl));
-        h3::open_control(*q, {}, dl);
-        auto s = q->open_bidi(dl);
-        s->write_all(h3::frame(kFrameHeaders, h3::literal_headers({{":method", "CONNECT"}, {":authority", address}})), dl);
-        const int status = h3::read_status(*s, dl);
+        std::shared_ptr<xhttp::h3::Connection> connection;
+        {
+            std::unique_lock lock(l4_mu_, dl);
+            if (!lock.owns_lock()) throw NetError(NetError::Kind::Timeout, "masque: L4 connection deadline");
+            if (!l4_ || !l4_->usable())
+                l4_ = xhttp::h3::connect(quic_opts_, *quic_, handshake_deadline(dl));
+            connection = l4_;
+        }
+        auto request = connection->request({"CONNECT", address, {}, {}}, std::nullopt, dl);
+        const int status = request->status(dl);
         if (status < 200 || status > 299) fail("CONNECT rejected with status " + std::to_string(status));
-        return h3::data_stream(std::move(q), std::move(s));
+        return std::make_unique<L4Stream>(std::move(request));
     }
 
     Opts opts_, quic_opts_;
@@ -747,6 +770,8 @@ private:
     std::unique_ptr<QuicOptions> quic_;
     std::mutex mu_;
     std::shared_ptr<Tunnel> tunnel_;
+    std::timed_mutex l4_mu_;
+    std::shared_ptr<xhttp::h3::Connection> l4_;
 };
 
 void MasquePackets::send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) {

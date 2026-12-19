@@ -239,7 +239,7 @@ Masque 按 mihomo 的 `transport/masque` 实现 Cloudflare WARP 的 MASQUE 接�
 
 - `network` 留空或为 `h3`：HTTP/3 扩展 CONNECT（`:protocol cf-connect-ip`），先通告全部路由，IP 包放在上下文 ID 为 0 的 HTTP 数据报里。
 - `network: h2`：TCP 上 TLS 的 HTTP/2 CONNECT（`cf-connect-proto: cf-connect-ip`），IP 包放在类型 0 的 DATAGRAM capsule 里。
-- `network: h3-l4proxy`：每次拨号对 `consumer-masque-proxy.cloudflareclient.com` 发一个普通 HTTP/3 CONNECT；和当前对照的 mihomo 版本一样，不支持 UDP。
+- `network: h3-l4proxy`：对 `consumer-masque-proxy.cloudflareclient.com` 发普通 HTTP/3 CONNECT，每次拨号单独开流、跨拨号共享一条 QUIC 连接；和 mihomo 一样不支持 UDP。
 - 前两种模式下，隧道内的 TCP、UDP 由内置 lwIP 协议栈承载（`ip` / `ipv6` 为本端地址，`mtu` 默认 1280，并按 QUIC 数据报能装下的大小取小）；与 mihomo 一样一条隧道供所有拨号共用，断开后下次拨号重建。`remote-dns-resolve` 与 `dns` 生效。
 - QUIC 数据报不重传，quic-go 服务端也只为应用排队 128 个，lwIP 又不做发送节奏控制，因此 HTTP/3 隧道每毫秒最多发 32 个包，避免突发丢包让 TCP 等待重传超时。
 - `ip-stack` 只校验取值；`cwnd`、`bbr-profile` 只做解析，`congestion-controller` 取 `cubic`、`new_reno`、`bbr`。
