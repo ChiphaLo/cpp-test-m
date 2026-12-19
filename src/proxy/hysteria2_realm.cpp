@@ -12,8 +12,8 @@
 
 #include "core/json.hpp"
 #include "macros/macro.hpp"
-#include "net/http.hpp"
 #include "proxy/crypto.hpp"
+#include "proxy/xhttp.hpp"
 
 namespace ms::proxy::hy2 {
 namespace {
@@ -262,7 +262,8 @@ UdpTarget punch(std::vector<Socket>& sockets, std::vector<Endpoint> peers, const
 
 }  // namespace
 
-Realm::Realm(const Opts& o) : token_(o.str("token")), stun_servers_(o.list("stun-servers")) {
+Realm::Realm(const Opts& o, const Opts& outbound)
+    : token_(o.str("token")), stun_servers_(o.list("stun-servers")) {
     const auto url = net::Url::parse(o.str("server-url"));
     if (!url || (url->scheme != "http" && url->scheme != "https") || !url->port_or_default() ||
         !url->userinfo.empty() || !url->query.empty() || !url->fragment.empty() ||
@@ -275,13 +276,15 @@ Realm::Realm(const Opts& o) : token_(o.str("token")), stun_servers_(o.list("stun
     if (token_.find_first_of("\r\n\0", 0, 3) != std::string::npos) fail("realm: invalid token");
     while (!controller_.path.empty() && controller_.path.back() == '/') controller_.path.pop_back();
     controller_.path += "/v1/" + path_segment(id) + "/connect";
-    tls_ = parse_tls(o, controller_.host, "sni");
-    if (!tls_.alpn.empty() && std::find(tls_.alpn.begin(), tls_.alpn.end(), "http/1.1") == tls_.alpn.end())
-        fail("realm: controller ALPN must allow http/1.1");
-    tls_.alpn = {"http/1.1"};
+    auto tls = parse_tls(o, controller_.host, "sni");
+    tls.enabled = controller_.scheme == "https";
+    if (tls.alpn.empty()) tls.alpn = {"h2", "http/1.1"};
     if (o.str("certificate").empty() != o.str("private-key").empty() ||
-        (!o.str("certificate").empty() && (tls_.certificate.empty() || tls_.private_key.empty())))
+        (!o.str("certificate").empty() && (tls.certificate.empty() || tls.private_key.empty())))
         fail("realm: both readable certificate and private-key are required");
+    const auto version = tls.enabled ? xhttp::Version::H2 : xhttp::Version::H1;
+    control_ = std::make_shared<xhttp::PostClient>(
+        xhttp::Endpoint{outbound, controller_.host, controller_.port_or_default(), std::move(tls), version}, 1);
 }
 
 UdpTarget Realm::connect(const Opts& outbound, Deadline dl) const {
@@ -292,17 +295,14 @@ UdpTarget Realm::connect(const Opts& outbound, Deadline dl) const {
     for (const auto& e : addresses) w.string(net::join_host_port(e.host, e.port));
     w.end_array().key("nonce").string(crypto::hex(crypto::random_bytes(16)))
         .key("obfs").string(crypto::hex(crypto::random_bytes(32))).end_object();
-    auto stream = dial_server(controller_.host, controller_.port_or_default(), dl, outbound);
-    if (controller_.scheme == "https") stream = tls_handshake(std::move(stream), tls_, dl);
-    net::HttpConnection control(std::move(stream));
-    net::HeaderList headers = {{"Content-Type", "application/json"}, {"Connection", "close"}};
+    std::vector<std::pair<std::string, std::string>> headers = {{"Content-Type", "application/json"}};
     if (!token_.empty()) headers.emplace_back("Authorization", "Bearer " + token_);
-    control.write_request("POST", controller_, headers, w.str(), dl);
-    net::HttpResponse resp;
-    if (!control.read_head(resp, dl)) fail("realm: controller did not respond");
-    if (resp.status_code < 200 || resp.status_code > 299)
-        fail("realm: controller returned HTTP " + std::to_string(resp.status_code));
-    const auto doc = json::parse(control.read_body_all(dl, 65536));
+    auto resp = control_->post(controller_.host_header(), controller_.request_target(), headers, w.take(), dl);
+    if (resp.status < 200 || resp.status > 299)
+        fail("realm: controller returned HTTP " + std::to_string(resp.status));
+    const auto raw = resp.body->read_all(dl, 65537);
+    if (raw.size() > 65536) fail("realm: oversized controller response");
+    const auto doc = json::parse(raw);
     const auto* nonce = doc.field("nonce");
     const auto* obfs = doc.field("obfs");
     const auto* peers = doc.field("addresses");

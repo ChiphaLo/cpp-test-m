@@ -101,6 +101,12 @@ constexpr std::size_t kMaxBuffered = 4 * 1024 * 1024;
 constexpr std::size_t kMaxUni = 65536 + 512;
 constexpr std::size_t kMaxPackets = 128;
 
+struct VersionRestart { std::uint32_t version; };
+
+std::uint32_t quic_wire_version(int version) {
+    return version == 2 ? NGTCP2_PROTO_VER_V2 : NGTCP2_PROTO_VER_V1;
+}
+
 ngtcp2_tstamp timestamp() {
     return duration_cast<nanoseconds>(net::Clock::now().time_since_epoch()).count();
 }
@@ -173,7 +179,7 @@ public:
         if (tls_) ngtcp2_crypto_ossl_ctx_del(tls_);
     }
 
-    void connect(const Opts& o, Deadline dl) {
+    void connect(const Opts& o, Deadline dl, std::uint32_t version, std::uint32_t original_version) {
         static const int crypto_init = ngtcp2_crypto_ossl_init();
         if (crypto_init != 0) fail("quic: failed to initialize OpenSSL");
         if (options_.jls) {
@@ -195,6 +201,14 @@ public:
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
         settings.initial_ts = timestamp();
+        for (const auto allowed : options_.versions) versions_.push_back(quic_wire_version(allowed));
+        if (!versions_.empty()) {
+            settings.preferred_versions = settings.available_versions = versions_.data();
+            settings.preferred_versionslen = settings.available_versionslen = versions_.size();
+            // On a restart ngtcp2 checks the authenticated peer Version
+            // Information against the original offer (RFC 9368).
+            settings.original_version = original_version;
+        }
         settings.no_pmtud = !options_.path_mtu_discovery;
         settings.max_tx_udp_payload_size = options_.path_mtu_discovery ? kProbedPacketLimit : kPacket;
         settings.max_stream_window = options_.max_rx_stream_window;
@@ -219,11 +233,13 @@ public:
         if (RAND_bytes(dcid.data, static_cast<int>(cid)) != 1 || RAND_bytes(scid.data, static_cast<int>(cid)) != 1)
             fail("quic: random CID failed");
         const auto cb = callbacks(options_.jls);
-        const std::uint32_t version = options_.version == 2 ? NGTCP2_PROTO_VER_V2 : NGTCP2_PROTO_VER_V1;
         check(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_.path, version, &cb, &settings, &p, nullptr, this));
         if (tls_) ngtcp2_conn_set_tls_native_handle(conn_, tls_);
         if (options_.keep_alive_ms) ngtcp2_conn_set_keep_alive_timeout(conn_, options_.keep_alive_ms * NGTCP2_MILLISECONDS);
         while (!ngtcp2_conn_get_handshake_completed2(conn_)) pump(dl);
+        if (!versions_.empty() &&
+            std::find(versions_.begin(), versions_.end(), ngtcp2_conn_get_negotiated_version2(conn_)) == versions_.end())
+            fail("quic: negotiated version is not in the configured allowlist");
         if (jls_) {
             if (jls_->alpn().empty()) fail("quic: no ALPN negotiated");
         } else {
@@ -251,6 +267,8 @@ public:
         }
         flush(dl);
     }
+
+    UdpTarget take_restart_socket() { return std::move(udp_); }
 
     StreamPtr open_bidi(Deadline dl, std::string_view complete_request) override {
         const Id id = open_stream(false, dl);
@@ -292,7 +310,30 @@ public:
             throw;
         }
     }
+    StreamPtr try_open_uni(Deadline dl) override {
+        ready(dl);
+        Id id;
+        const auto result = ngtcp2_conn_open_uni_stream(conn_, &id, nullptr);
+        if (result == NGTCP2_ERR_STREAM_ID_BLOCKED) return {};
+        check(result);
+        try {
+            return std::make_unique<Stream>(shared_from_this(), id);
+        } catch (...) {
+            close();
+            throw;
+        }
+    }
+    StreamPtr try_accept_managed_uni() override {
+        auto stream = try_accept_uni_stream();
+        if (stream) {
+            auto& r = rx_.at(stream_id(*stream));
+            r.managed = true;
+            r.received = r.data.size();
+        }
+        return stream;
+    }
     WriteProgress write_some_bidi(net::Stream& stream, std::string_view data, bool fin, Deadline dl) override;
+    WriteProgress write_some_uni(net::Stream& stream, std::string_view data, bool fin, Deadline dl) override;
     void wait_io_only(Deadline dl) override { wait_io(dl); }
     bool alive() const override { return !closed_; }
     void release_stream(net::Stream& stream, std::optional<std::uint64_t> error) override {
@@ -302,11 +343,7 @@ public:
         if (auto it = rx_.find(id); it != rx_.end()) {
             auto& r = it->second;
             if (r.managed) {
-                rebate(r);
-                r.discarded = true;
-                std::string().swap(r.data);
-                r.pos = 0;
-                if (r.closed) rx_.erase(it);
+                discard_read(it);
             } else {
                 // Incremental server uni streams are released after EOF:
                 // read() has already returned the data and stream credit.
@@ -314,6 +351,13 @@ public:
             }
         }
         if (error) check(ngtcp2_conn_shutdown_stream(conn_, 0, id, *error));
+    }
+    void release_stream_read(net::Stream& stream, std::uint64_t error) override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        if (!s || closed_) return;
+        const auto id = s->id();
+        if (auto it = rx_.find(id); it != rx_.end() && it->second.managed) discard_read(it);
+        check(ngtcp2_conn_shutdown_stream_read(conn_, 0, id, error));
     }
     StreamPtr accept_uni_stream(Deadline dl) override {
         if (!options_.incremental_uni) fail("quic: incremental unidirectional streams are off");
@@ -344,6 +388,16 @@ public:
             if (accepted) return;
             if (!n) wait_io(dl);
         }
+    }
+    WriteProgress try_send_datagram(std::string_view data, Deadline dl) override {
+        ready(dl);
+        if (data.empty() || data.size() > max_datagram_size()) fail("quic: invalid datagram size");
+        int accepted = 0;
+        const auto n = ngtcp2_conn_write_datagram(conn_, nullptr, nullptr, out_.data(), out_.size(),
+                                                  &accepted, 0, 0, bytes(data), data.size(), timestamp());
+        check(n);
+        if (n) send(n, dl);
+        return {accepted ? data.size() : 0, n == 0};
     }
     std::string recv_datagram(Deadline dl) override {
         ready(dl);
@@ -491,6 +545,15 @@ private:
     }
     void check(ngtcp2_ssize rv) {
         if (rv >= 0) return;
+        if (rv == NGTCP2_ERR_RECV_VERSION_NEGOTIATION && !versions_.empty()) {
+            // This result comes only from ngtcp2's pre-handshake,
+            // connection-ID-validated Version Negotiation packet path.
+            // The socket stays open for the bounded restart, not the
+            // original ngtcp2 state or JLS/TLS transcript.
+            closed_ = true;
+            if (restart_version_) throw VersionRestart{restart_version_};
+            fail("quic: no mutually supported version");
+        }
         // An idle timeout requires a silent close. No further library calls
         // may be made on the connection after a terminal transport error.
         if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING) {
@@ -634,7 +697,19 @@ private:
             r.consumed = r.received;
         }
     }
+    void discard_read(std::map<Id, Rx>::iterator it) {
+        auto& r = it->second;
+        rebate(r);
+        r.discarded = true;
+        std::string().swap(r.data);
+        r.pos = 0;
+        if (r.closed) {
+            if ((it->first & 3) == 3 && !r.credited) ngtcp2_conn_extend_max_streams_uni(conn_, 1);
+            rx_.erase(it);
+        }
+    }
     void write(Id id, std::string_view data, bool fin, Deadline dl);
+    WriteProgress write_some(Id id, std::string_view data, bool fin, Deadline dl);
 
     UdpTarget udp_;
     QuicOptions options_;
@@ -657,6 +732,8 @@ private:
     std::deque<Id> new_uni_;
     std::unique_ptr<QuicJlsClient> jls_;
     std::string jls_error_;
+    std::vector<std::uint32_t> versions_;
+    std::uint32_t restart_version_ = 0;
     bool jls_hs_installed_ = false, jls_tp_set_ = false, jls_done_ = false;
 };
 
@@ -758,8 +835,11 @@ int Session::jls_progress() {
     }
     if (!j.server_transport_params().empty() && !jls_tp_set_) {
         const auto& tp = j.server_transport_params();
-        if (ngtcp2_conn_decode_and_set_remote_transport_params(conn_, bytes(tp), tp.size()) != 0) {
-            jls_error_ = "invalid QUIC transport parameters from the server";
+        const auto rv = ngtcp2_conn_decode_and_set_remote_transport_params(conn_, bytes(tp), tp.size());
+        if (rv != 0) {
+            jls_error_ = rv == NGTCP2_ERR_VERSION_NEGOTIATION_FAILURE
+                ? "peer QUIC version information did not validate"
+                : "invalid QUIC transport parameters from the server";
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         jls_tp_set_ = true;
@@ -828,16 +908,26 @@ void Session::write(Id id, std::string_view data, bool fin, Deadline dl) try {
 }
 
 QuicSession::WriteProgress Session::write_some_bidi(net::Stream& stream, std::string_view data, bool fin, Deadline dl) {
-    ready(dl);
     auto* s = dynamic_cast<Stream*>(&stream);
     if (!s || (s->id() & 3) != 0) fail("quic: not a local bidirectional stream");
-    const auto id = s->id();
+    return write_some(s->id(), data, fin, dl);
+}
+
+QuicSession::WriteProgress Session::write_some_uni(net::Stream& stream, std::string_view data, bool fin, Deadline dl) {
+    auto* s = dynamic_cast<Stream*>(&stream);
+    if (!s || (s->id() & 3) != 2) fail("quic: not a local unidirectional stream");
+    return write_some(s->id(), data, fin, dl);
+}
+
+QuicSession::WriteProgress Session::write_some(Id id, std::string_view data, bool fin, Deadline dl) {
+    ready(dl);
     const auto len = std::min<std::size_t>(data.size(), kPacket);
     if (buffered_ + len > kMaxBuffered) return {0, false};
     // ngtcp2 retains accepted bytes until acknowledged. Allocate the
     // ownership record before asking it to borrow the buffer.
     auto chunk = std::make_shared<const std::string>(data.substr(0, len));
-    auto& tx = tx_[id];
+    const auto [owned, fresh] = tx_.try_emplace(id);
+    auto& tx = owned->second;
     tx.pending.push_back({tx.offset, chunk});
     const auto flags = fin && len == data.size() ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
     ngtcp2_ssize consumed = -1;
@@ -849,13 +939,15 @@ QuicSession::WriteProgress Session::write_some_bidi(net::Stream& stream, std::st
         buffered_ += len;
     } else {
         tx.pending.pop_back();
+        if (fresh) tx_.erase(owned);
     }
     if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) return {0, false};
     if (n == NGTCP2_ERR_STREAM_SHUT_WR || n == NGTCP2_ERR_STREAM_NOT_FOUND)
         throw NetError(NetError::Kind::Closed, "quic: stream write side shut down");
     check(n);
     if (n) send(n, dl);
-    return {consumed > 0 ? static_cast<std::size_t>(consumed) : 0u, n == 0};
+    return {consumed > 0 ? static_cast<std::size_t>(consumed) : 0u, n == 0,
+            n > 0 && fin && len == data.size() && consumed == static_cast<ngtcp2_ssize>(len)};
 }
 
 ngtcp2_callbacks Session::callbacks(bool jls) {
@@ -867,6 +959,13 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
     c.hp_mask = ngtcp2_crypto_hp_mask_cb;
     c.recv_retry = ngtcp2_crypto_recv_retry_cb;
     c.update_key = jls ? &Session::jls_update_key : ngtcp2_crypto_update_key_cb;
+    c.recv_version_negotiation = [](ngtcp2_conn*, const ngtcp2_pkt_hd*, const std::uint32_t* offered,
+                                      std::size_t count, void* user) {
+        auto& s = *static_cast<Session*>(user);
+        if (!s.versions_.empty())
+            s.restart_version_ = ngtcp2_select_version(s.versions_.data(), s.versions_.size(), offered, count);
+        return 0;
+    };
     c.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     c.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     c.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
@@ -939,16 +1038,12 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
         }
         return 0;
     };
-    c.stream_reset = [](ngtcp2_conn*, Id id, std::uint64_t final_size, std::uint64_t, void* user, void*) {
+    c.stream_reset = [](ngtcp2_conn*, Id id, std::uint64_t, std::uint64_t, void* user, void*) {
         auto& s = *static_cast<Session*>(user);
-        if (auto it = s.rx_.find(id); it != s.rx_.end()) {
-            auto& r = it->second;
-            r.reset = true;
-            if (r.managed) {
-                r.received = std::max(r.received, final_size);
-                if (r.discarded) s.rebate(r);
-            }
-        }
+        // ngtcp2 restores credit for bytes not passed to the application's
+        // recv callback when the stream closes. Only delivered bytes need
+        // the application's rebate on discarding its receive buffer.
+        if (auto it = s.rx_.find(id); it != s.rx_.end()) it->second.reset = true;
         return 0;
     };
     c.stream_close = [](ngtcp2_conn*, std::uint32_t flags, Id id, std::uint64_t, void* user, void*) {
@@ -960,6 +1055,7 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
         if ((id & 3) == 3 && !s.options_.incremental_uni) s.rx_.erase(id);
         else if (auto it = s.rx_.find(id); it != s.rx_.end()) {
             if (it->second.discarded) {
+                if ((id & 3) == 3 && !it->second.credited) ngtcp2_conn_extend_max_streams_uni(s.conn_, 1);
                 s.rx_.erase(it);
                 return 0;
             }
@@ -1055,9 +1151,24 @@ QuicPtr quic_connect(const Opts& o, const QuicOptions& options, Deadline dl) {
 }
 
 QuicPtr quic_connect(UdpTarget udp, const Opts& o, const QuicOptions& options, Deadline dl) {
+    const auto initial = quic_wire_version(options.versions.empty() ? options.version : options.versions.front());
     auto session = std::make_shared<Session>(std::move(udp), options);
-    session->connect(o, dl);
-    return session;
+    try {
+        session->connect(o, dl, initial, initial);
+        return session;
+    } catch (const VersionRestart& retry) {
+        auto retry_udp = session->take_restart_socket();
+        session.reset();
+        auto restarted = std::make_shared<Session>(std::move(retry_udp), options);
+        // ngtcp2 discards further VN packets on this attempt. TLS and
+        // timeout errors are deliberately not caught or retried.
+        try {
+            restarted->connect(o, dl, retry.version, initial);
+        } catch (const VersionRestart&) {
+            fail("quic: repeated version negotiation");
+        }
+        return restarted;
+    }
 }
 
 }  // namespace ms::proxy

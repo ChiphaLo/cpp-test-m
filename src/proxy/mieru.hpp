@@ -28,6 +28,8 @@ int fixed_int(int n, std::string_view hint);
 // The parts of a TrafficPattern (base64 protobuf) that this client uses,
 // after mieru's implicit generation from `seed` (trafficpattern.Config).
 struct TrafficPattern {
+    bool tcp_fragment = false;
+    int tcp_fragment_sleep_ms = 0;
     // Nonce pattern.
     int nonce_type = 0;  // 0 random, 1 printable, 2 printable subset, 3 fixed
     bool nonce_all_udp = false;

@@ -7,8 +7,8 @@
 #include <memory>
 
 #include "proxy/crypto.hpp"
-#include "proxy/transport.hpp"
 #include "proxy/v2ray.hpp"
+#include "proxy/xhttp.hpp"
 
 namespace ms::proxy {
 
@@ -114,19 +114,21 @@ public:
         if (user.empty()) fail("x365: missing uuid");
         if (map_user_id(user).size() != 16) fail("x365: invalid uuid");
         user_id_ = user;
-        tls_ = parse_tls(opts_, opts_.str("server"));
-        tls_.enabled = true;
+        const auto server = opts_.str("server");
+        auto tls = parse_tls(opts_, server);
+        tls.enabled = true;
+        xhttp_ = std::make_unique<xhttp::Client>(
+            xhttp::parse_plan(opts_, server, static_cast<std::uint16_t>(opts_.integer("port")), tls));
     }
 
     std::string type_name() const override { return "X365"; }
     StreamPtr dial(const std::string& host, std::uint16_t port, Deadline dl) override {
-        StreamPtr tunnel = open_transport(opts_, server, this->port, tls_, "xhttp", dl);
-        return x365_stream(std::move(tunnel), user_id_, host, port);
+        return x365_stream(xhttp_->dial(dl), user_id_, host, port);
     }
 
 private:
     Opts opts_;
-    TlsConfig tls_;
+    std::unique_ptr<xhttp::Client> xhttp_;
     std::string user_id_;
 };
 

@@ -100,6 +100,7 @@ class H3Connection final : public Connection, public std::enable_shared_from_thi
 public:
     explicit H3Connection(QuicPtr q) : q_(std::move(q)) {}
     ~H3Connection() override {
+        timer_.stop();
         if (q_) q_->close();
     }
     bool usable() const override { return !broken_; }
@@ -131,16 +132,39 @@ public:
         s.reset();
     }
 
-    void start(Deadline dl) {
+    void start(Deadline dl, std::chrono::milliseconds keep_alive) {
         // Control stream: type 0x00 and an empty SETTINGS frame, so the
         // server uses no QPACK dynamic table for our responses.
         q_->write_uni(q_->open_uni(dl), std::string_view("\x00\x04\x00", 3), false, dl);
+        if (keep_alive.count() > 0) {
+            // ngtcp2 schedules and emits the configured QUIC PING. Keep
+            // driving its timers even when no XHTTP exchange is active.
+            const auto interval = ConnectionTimer::sample_interval(keep_alive);
+            timer_.start(net::after(interval), [this, interval]() -> std::optional<Deadline> {
+                try {
+                    const auto lk = lock_io(net::after_ms(20));
+                    if (broken_) return std::nullopt;
+                    try {
+                        q_->poll(net::after_ms(5));
+                    } catch (const NetError& e) {
+                        if (!e.timeout()) {
+                            broken_ = true;
+                            return std::nullopt;
+                        }
+                    }
+                } catch (const NetError&) {
+                    // Application I/O is already driving the same timers.
+                }
+                return net::after(interval);
+            });
+        }
     }
 
 private:
     QuicPtr q_;
     std::atomic<bool> broken_{false};
     IoGate io_{"xhttp: h3 I/O deadline"};
+    ConnectionTimer timer_;
 };
 
 class H3Request final : public Request {
@@ -346,7 +370,7 @@ int decode_status(std::string_view in) {
 }
 
 std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server, std::uint16_t port,
-                                    const TlsConfig& tls, Deadline dl) {
+                                    const TlsConfig& tls, std::chrono::seconds keep_alive, Deadline dl) {
     YAML::Node n = YAML::Clone(opts.node());
     n["server"] = server;
     n["port"] = port;
@@ -357,8 +381,10 @@ std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server,
     const Opts o(n);
     QuicOptions options(o);
     options.alpn = {"h3"};
+    const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(keep_alive);
+    options.keep_alive_ms = static_cast<std::uint64_t>(idle.count());
     auto c = std::make_shared<H3Connection>(quic_connect(o, options, dl));
-    c->start(dl);
+    c->start(dl, idle);
     return c;
 }
 

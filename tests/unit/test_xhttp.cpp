@@ -247,6 +247,26 @@ TEST(Xhttp, XmuxDownloadSettingsInheritOrReplacePoolLimits) {
     EXPECT_EQ(download_only.down_reuse->h_max_request_times.min, 2);
 }
 
+TEST(Xhttp, KeepaliveFollowsHttpVersionAndDownloadOverride) {
+    using std::chrono::seconds;
+    EXPECT_EQ(plan("network: xhttp").up.keep_alive, seconds(45));
+    EXPECT_EQ(plan("network: xhttp, tls: true, alpn: [h3]").up.keep_alive, seconds(10));
+    EXPECT_EQ(plan("network: xhttp, alpn: [http/1.1], xhttp-opts: {reuse-settings: "
+                   "{h-keep-alive-period: 1}}").up.keep_alive, seconds(0));
+
+    const auto inherited = plan("network: xhttp, tls: true, xhttp-opts: {reuse-settings: "
+                                "{h-keep-alive-period: 8}, download-settings: {alpn: [h3]}}");
+    ASSERT_TRUE(inherited.down);
+    EXPECT_EQ(inherited.up.keep_alive, seconds(8));
+    EXPECT_EQ(inherited.down->keep_alive, seconds(8));
+
+    const auto override = plan("network: xhttp, tls: true, xhttp-opts: {reuse-settings: "
+                               "{h-keep-alive-period: -1}, download-settings: {alpn: [h3], reuse-settings: {}}}");
+    ASSERT_TRUE(override.down);
+    EXPECT_EQ(override.up.keep_alive, seconds(0));
+    EXPECT_EQ(override.down->keep_alive, seconds(10));
+}
+
 #ifdef MIAOSPEED_HAVE_QUIC
 TEST(Xhttp, Http3HeaderSections) {
     x::h3::Head head{"POST", "h.example", "/p", {{"content-type", "application/grpc"}}};

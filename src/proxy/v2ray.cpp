@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "proxy/crypto.hpp"
+#include "proxy/mekya.hpp"
 #include "proxy/plugins.hpp"
 #include "proxy/protocols.hpp"
 #include "proxy/xhttp.hpp"
@@ -280,7 +281,8 @@ public:
         id_ = user_id(uuid);
         network_ = lower(o.str("network"));
         const bool mkcp = !vless && (network_ == "mkcp" || network_ == "kcp");  // VMess only
-        if (!mkcp && !known_network(network_)) fail("unsupported network: " + network_);
+        const bool mekya = !vless && network_ == "mekya";
+        if (!mkcp && !mekya && !known_network(network_)) fail("unsupported network: " + network_);
         if (!o.sub("tlsmirror-opts").str("primary-key").empty()) fail("unsupported TLS mode: TLSMirror");
         tls_ = parse_tls(o, o.str("server"));
         std::string mode;
@@ -290,6 +292,8 @@ public:
         if (network_ == "xhttp")
             xhttp_ = std::make_unique<xhttp::Client>(
                 xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_));
+        if (mekya)
+            mekya_ = std::make_unique<mekya::Client>(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_);
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");
         if (tls_.reality.enabled && network_ == "ws") fail("VLESS REALITY does not support WebSocket");
 
@@ -349,6 +353,7 @@ public:
 
 private:
     StreamPtr open(Deadline dl) const {
+        if (mekya_) return mekya_->dial(dl);
         return xhttp_ ? xhttp_->dial(dl) : open_transport(opts_, server, port, tls_, network_, dl);
     }
 
@@ -367,6 +372,7 @@ private:
     std::string id_, network_, cipher_;
     TlsConfig tls_;
     std::unique_ptr<xhttp::Client> xhttp_;
+    std::unique_ptr<mekya::Client> mekya_;
 };
 
 }  // namespace

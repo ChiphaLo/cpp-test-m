@@ -482,7 +482,7 @@ public:
             fail("hysteria2: invalid password");
         if (o.sub("realm-opts").boolean("enable")) {
             if (!o.str("ports").empty()) fail("hysteria2: realm and port hopping are mutually exclusive");
-            realm_.emplace(o.sub("realm-opts"));
+            realm_.emplace(o.sub("realm-opts"), o);
         }
         if (!o.str("ports").empty()) {
             quic_.hopping = std::make_shared<QuicPorts>(hy2::parse_ports(o.str("ports"), o.str("hop-interval")));

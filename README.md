@@ -64,14 +64,17 @@ ctest --test-dir build --output-on-failure
 
 两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`httpupgrade`、`h2`、`grpc`、`xhttp` 和 TLS。
 VMess 另有 `network: mkcp`（或 `kcp`）：按 mihomo 的 `transport/mkcp` 实现 V2Ray mKCP，`mkcp-opts` 的 `mtu`、`tti`、`uplink-capacity`、`downlink-capacity`、`congestion`、`write-buffer`、`read-buffer` 决定窗口与重传，`seed` 为空时用 FNV-1a 简单认证、否则用 AES-128-GCM，`header` 支持 `srtp`、`utp`、`wechat-video`、`dtls`、`wireguard` 伪装头，可再叠加 TLS。关闭连接时直接向对端发送终止段，不等 mihomo 那样的慢关闭流程。
+
+VMess 的 `network: mekya` 将原生 mKCP 数据包装入带会话 ID 的 HTTP POST，支持 h2c、TLS 上的 HTTP/2 和 HTTP/1.1。`mekya-opts.url` 决定 HTTP 请求 URL；实际仍连接节点的 `server:port`。支持 `h2-pool-size`、`max-write-delay`、`max-request-size`、`polling-interval-initial` 和嵌套的 `kcp`。客户端限制并发请求和缓冲；接收请求中断后，遗漏的包由 mKCP 重传。
 `httpupgrade` 使用 HTTP/1.1 Upgrade 建立不带 WebSocket 分帧的双向字节流；可通过 `httpupgrade-opts.host`、`path` 和 `headers` 配置请求。
 `xhttp` 由 `src/proxy/xhttp.cpp` 实现，支持 `stream-one`、`stream-up`、`packet-up` 和 `auto`，HTTP 版本随 `alpn` 选择：默认 HTTP/2（TLS 或明文 h2c），`[http/1.1]` 为 HTTP/1.1，`[h3]` 为 HTTP/3（需 TLS，QPACK 只用静态表）。支持浏览器默认头、Referer 或 obfs padding（header / query / cookie，`repeat-x` 与按 HPACK Huffman 长度调整的 `tokenish`）、session / seq / 上行数据的位置与分块、`session-table`、`session-length`、自定义上行方法和 `download-settings`。
 
-`reuse-settings` 在三种 HTTP 版本上都可以跨拨号复用，支持 `max-concurrency`、`max-connections`、`c-max-reuse-times`、`h-max-request-times` 和 `h-max-reusable-secs`。和 mihomo 一样，按隧道借用次数而非每个 POST 计请求额度；独立下行使用自己的池，未覆盖的设置继承上行。连接达到寿命或次数上限后停止接收新拨号，不中断已有隧道；当前不会按 `h-keep-alive-period` 主动发后台 PING。
-GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
+`reuse-settings` 在三种 HTTP 版本上都可以跨拨号复用，支持 `max-concurrency`、`max-connections`、`c-max-reuse-times`、`h-max-request-times` 和 `h-max-reusable-secs`。和 mihomo 一样，按隧道借用次数而非每个 POST 计请求额度；独立下行使用自己的池，未覆盖的设置继承上行。连接达到寿命或次数上限后停止接收新拨号，不中断已有隧道。`h-keep-alive-period` 控制 HTTP/2 和 QUIC 的协议级保活（默认分别为 45 秒、10 秒，负值关闭）；HTTP/1.1 不为保活发送额外请求。
+GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS。UDP 在首次发送时解析目标并建立单目标关联；`mux: true` 按 mihomo 为每次拨号建立单流 smux 封装，不跨拨号复用。
+X365 仅支持 TCP，使用 XHTTP `stream-one`，与 VMess/VLESS 一样支持 `reuse-settings`；服务端须理解 X365 请求和响应头。
 TrustTunnel 默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道分帧传输。两种 HTTP 版本的 TCP 和 UDP CONNECT 都共享各自的出站连接池：优先复用活跃流最少的连接，默认最多 8 条连接、达到 5 条活跃流时可扩容；支持 `max-connections`、`min-streams`、`max-streams` 和 `health-check`（7 秒间隔的认证 `_check`）。不活跃的连接 30 秒后回收，达到对端流上限时等待。不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
-VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。VMess 的 `tlsmirror-opts` 与 `network: mekya` 尚未实现。
+VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。VMess 的 `tlsmirror-opts` 尚未实现。
 
 | 协议 | 配置 | 开启 `udp: true` 后 |
 | --- | --- | --- |
@@ -117,12 +120,12 @@ ech-opts:
   query-server-name: ""              # 可选，改用该域名查询 HTTPS 记录
 ```
 
-- TCP 上的 ECH 握手由内置的 TLS 1.3 客户端（`src/proxy/minitls.cpp`）完成，HPKE（RFC 9180）在 `src/proxy/hpke.cpp` 中实现。真实 SNI 和 ALPN 放在加密的内层 ClientHello 里，外层 SNI 是 ECHConfig 的 public name。
-- 支持 DHKEM(X25519)，KDF 为 HKDF-SHA256/384/512，AEAD 为 AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305；从 ECHConfigList 中取第一个可用的 `0xfe0d` 配置。
+- TCP 上默认使用启用 ECH 的 OpenSSL 4，可处理 HelloRetryRequest；未链接原生 ECH 或显式配置浏览器指纹时使用内置 TLS 1.3 客户端（`src/proxy/minitls.cpp`）。真实 SNI 和 ALPN 放在加密的内层 ClientHello 里，外层 SNI 是 ECHConfig 的 public name。
+- 内置客户端支持 DHKEM(X25519)，KDF 为 HKDF-SHA256/384/512，AEAD 为 AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305；从 ECHConfigList 中取第一个可用的 `0xfe0d` 配置。
 - 证书按真实 SNI 校验，`skip-cert-verify` 与 `fingerprint` 照常生效。服务端未接受 ECH 时握手直接失败，不会退化为明文 SNI，也不会自动使用服务端下发的 retry configs。
 - `config` 留空时通过系统解析器查询 HTTPS 记录（类型 65）的 `ech` 参数，结果缓存一分钟；mihomo 使用自己的 DNS 设置查询。
 - QUIC 在链接启用了 ECH 的 OpenSSL 4 时使用库中的 ECH 实现；OpenSSL 3.5 仍可构建 QUIC，但配置 ECH 会明确报错。已用 Hysteria2 和 TUIC v5 双向互操作验证，错误的 ECHConfig 不会回退为明文 SNI。QUIC 还支持 `certificate`、`private-key` 和 `name-cert-verify`。JLS 不与 QUIC ECH 或客户端证书叠加。
-- 内置的 TCP 握手不支持 ECH 与 REALITY 或客户端证书叠加、HelloRetryRequest、内层 ClientHello 扩展压缩（`ech_outer_extensions`）或自动重试。
+- TCP 上的 ECH 不与 REALITY 或客户端证书叠加。内置客户端不支持 HelloRetryRequest 或内层 ClientHello 扩展压缩（`ech_outer_extensions`）；两种实现均不会自动使用 ECH retry configs 新建连接。
 
 ## Hysteria2 与 TUIC
 
@@ -162,7 +165,7 @@ congestion-controller: cubic
 ```
 
 - Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持 Salamander 和 Gecko（`obfs: gecko`；`obfs-min-packet-size` / `obfs-max-packet-size` 默认 512 / 1200 字节）。转发的 UDP 载荷支持分片与重组，单个载荷上限为 4096 字节。
-- Hysteria2 的 `realm-opts` 支持 STUN 地址发现、Realm 控制端协商、UDP 打洞，并用打洞的同一个 socket 发起 QUIC。与端口跳跃互斥。控制面使用 HTTP/1.1，支持 HTTPS 和独立的 `name-cert-verify`；暂不支持只提供 HTTP/2 的控制端。部署时建议用启用证书校验的 HTTPS，保护控制端的 Bearer 令牌。
+- Hysteria2 的 `realm-opts` 支持 STUN 地址发现、Realm 控制端协商、UDP 打洞，并用打洞的同一个 socket 发起 QUIC。与端口跳跃互斥。控制面支持 HTTP/1.1 和 HTTPS 上的 HTTP/2，接受独立的 `name-cert-verify`。部署时建议用启用证书校验的 HTTPS，保护控制端的 Bearer 令牌。
 - **Brutal** 使用 `down` 向服务端声明接收速率，`up` 指定上传目标，裸数字以 Mbps 计。认证成功后，若 `up` 大于零且服务端未要求自动探测，客户端按 `up` 与服务端非零接收上限的较小值启用 Brutal。控制器根据 RTT、确认包和丢包调整拥塞窗口及发包间隔，丢包补偿最多增加 25% 的发送速率。未指定上传速率或收到 `auto` 时使用 BBR。
 - **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
 - TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
@@ -198,11 +201,11 @@ OpenVPN 按 mihomo 的 `transport/openvpn` 实现，连接 `dev tun` 的服务�
 
 Sudoku 按 mihomo 的实现把字节编码成数独提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持四种 `table-type`、`custom-table` / `custom-tables`、`aead-method`、`padding-min` / `padding-max` 和紧凑下行。`key` 可以是普通口令、服务端公钥或私钥。
 
-HTTP mask 支持 `legacy`、`stream`、`poll`、`auto`、`ws`，接受平铺选项和嵌套的 `httpmask`。显式 `multiplex: on` 时多条 TCP 流共用载体，UDP 仍单独使用 UoT。HTTPS 控制面使用 HTTP/1.1；尚不支持加密 KIP 首包搭载、`multiplex: auto` 下跨拨号 HTTP 池或预连接，也不保证在下行请求意外中断后续传。
+HTTP mask 支持 `legacy`、`stream`、`poll`、`auto`、`ws`，接受平铺选项和嵌套的 `httpmask`。显式 `multiplex: on` 时多条 TCP 流共用载体，UDP 仍单独使用 UoT。HTTPS 控制面使用 HTTP/1.1；`multiplex: auto` 复用已完整读完响应的 HTTP/1.1 连接，不合并逻辑会话。`stream` 和 `poll` 下行意外断开时会使用原会话令牌重开请求，但协议没有续传偏移，不能保证重放部分交付时丢失的字节。尚不支持加密 KIP 首包搭载、主动预连接或 HTTP/2 控制面。
 
 ## Mieru
 
-Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`、`handshake-mode`（`HANDSHAKE_NO_WAIT` 把请求随首包发出）和 `traffic-pattern`（随机数类型与长度、填充上限、低熵编码及掩码旋转）。TCP 底层支持 `multiplexing`，按等级在复用现有载体与新建载体之间选择；UDP 底层仍每个会话单独使用载体。`traffic-pattern` 中的 TCP 分片休眠暂不执行。
+Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底层都可用。UDP 底层自带序号、确认、退避重传与拥塞窗口，丢包时仍能完成传输。会话内先发 SOCKS5 风格的请求，再转发数据；`udp: true` 时 UDP 经 UDP ASSOCIATE 在会话内分帧转发。支持 `port` 或 `port-range`、`handshake-mode` 和 `traffic-pattern`。CONNECT 会话在 TCP 和 UDP 两种底层都支持 `multiplexing`；UDP 底层上的会话各自维护重传。UDP ASSOCIATE 独占载体，因为固定版本的 mihomo 按载体源地址而非会话 ID 关联回包，复用会串包。`traffic-pattern` 的 TCP 分片与休眠仅作用于会话控制帧，与 mieru v3.38 一致。
 
 ## Miu
 
@@ -221,13 +224,14 @@ TCP 和 UoT 在双方完成 END 交换后才复用通道；流提前关闭时先
 
 ## ShadowQuic
 
-ShadowQuic 按 mihomo 的 `transport/shadowquic` 实现：QUIC（`quic-versions` 取 `v1` 或 `v2`，默认 v1）上的 TLS 1.3 握手用 JLS 认证，不需要服务端证书。OpenSSL 不允许改写 ClientHello 的随机数，因此这里用一个只支持 TLS 1.3 的小型客户端（`src/proxy/quic_jls.cpp`）接到 ngtcp2 上；认证失败时服务端会把连接转给 `jls-upstream`，客户端握手失败。
+ShadowQuic 按 mihomo 的 `transport/shadowquic` 实现：QUIC（`quic-versions` 是按优先顺序排列的 `v1` / `v2` 列表，默认 v1）上的 TLS 1.3 握手用 JLS 认证，不需要服务端证书。OpenSSL 不允许改写 ClientHello 的随机数，因此这里用一个只支持 TLS 1.3 的小型客户端（`src/proxy/quic_jls.cpp`）接到 ngtcp2 上；认证失败时服务端会把连接转给 `jls-upstream`，客户端握手失败。
 
+- 仅在收到 ngtcp2 校验通过的 Version Negotiation 后，按允许列表重试一次；超时或 TLS 认证失败不会触发降级。固定版 mihomo 的 JLS 服务端将不支持的初始包转给 `jls-upstream`，且不提供 v2 重试所需的 RFC 9368 认证版本信息；连接该版本的仅 v2 服务端时应将 v2 放在首位。
 - TCP 用命令 `0x01`；UDP 默认走 QUIC 数据报（`0x03`），`udp-over-stream: true` 时走单向流（`0x04`）。
 - `up` / `down` 不为空时，与 mihomo 一样在后台协商 Brutal：服务端回复后按协商速率发送，未回复或回复 `auto` 时保持 `congestion-controller` 指定的算法（`cubic`、`new_reno`、`bbr`，默认 cubic）。
 - `keep-alive-interval`（毫秒）、`max-datagram-frame-size`（默认 1400）、`alpn`（默认 `h3`）生效。
 - 支持 `recv-window-conn`（流级）和 `recv-window`（连接级），自定义值最高 64 MiB。支持 `disable-mtu-discovery`；`max-open-streams` 限制对端发起的单向流（最高 4096），不会开放未使用的对端双向流。
-- 与 mihomo 的差异：每次 TCP 拨号和每个 UDP 关联各用一条 QUIC 连接；`zero-rtt`、`cwnd`、`bbr-profile` 未实现。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致。
+- TCP 和两种 UDP 模式共享出站的 QUIC 连接；流关闭不影响同一连接上的其他会话，连接失效时下次拨号重建。`zero-rtt`、`cwnd`、`bbr-profile` 和持续自动调节 Brutal/BBR 尚未实现。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致。
 
 ## Masque
 
@@ -264,7 +268,7 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程，mihomo 支持的代理协议均已原生实现。
+运行时不需要外部 mihomo 进程；上游 miaospeed 的 `interfaces.AllProxyTypes` 所列 23 种代理均有原生出站。各出站的配置、复用及 TLS 能力并不全部等同于固定版 mihomo，已知差异见本节及各协议说明。mihomo 可解析但不在上游测速类型白名单中的 Direct、DNS、Reject、Rematch、Tailscale、ZeroTier、EasyTier 不算在这 23 种内。
 
 插件方面，`restls` 已实现（见上文）。`jls`（Shadowsocks、Snell 的插件，AnyTLS、Trojan、VMess、VLESS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 

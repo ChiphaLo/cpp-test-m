@@ -4,6 +4,7 @@
 #include <nghttp2/nghttp2.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <thread>
 
+#include "net/tls.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/plugins.hpp"
 #include "proxy/encoding.hpp"
@@ -617,6 +619,7 @@ public:
         }
     }
     ~H2Conn() {
+        timer_.stop();
         if (session_) nghttp2_session_del(session_);
         try {
             carrier_->close();
@@ -625,6 +628,12 @@ public:
     }
     H2Conn(const H2Conn&) = delete;
     H2Conn& operator=(const H2Conn&) = delete;
+
+    void start_keepalive(std::chrono::seconds period) {
+        if (period.count() <= 0) return;
+        const auto sample = ConnectionTimer::sample_interval(period);
+        timer_.start(net::after(sample), [this, period, sample] { return keepalive(period, sample); });
+    }
 
     bool usable(Deadline dl) {
         const auto lk = io_.acquire(dl);
@@ -776,6 +785,41 @@ public:
     }
 
 private:
+    std::optional<Deadline> keepalive(std::chrono::seconds period, std::chrono::milliseconds sample) {
+        try {
+            const auto lk = io_.acquire(net::after_ms(30));
+            if (dead_ || goaway_) return std::nullopt;
+            try {
+                // Process queued HTTP/2 frames first. A response or PING
+                // ACK can already be waiting when this timer expires.
+                recv_turn(net::after_ms(5));
+            } catch (const NetError& e) {
+                if (!e.timeout()) dead_ = true;
+            }
+            if (dead_ || goaway_) return std::nullopt;
+            const auto now = net::Clock::now();
+            if (ping_deadline_ && now >= *ping_deadline_) {
+                dead_ = true;
+                carrier_->close();
+                return std::nullopt;
+            }
+            if (!ping_deadline_ && now >= last_receive_ + period) {
+                if (nghttp2_submit_ping(session_, NGHTTP2_FLAG_NONE, kIdlePing.data()) != 0) {
+                    dead_ = true;
+                    return std::nullopt;
+                }
+                ping_deadline_ = now + std::chrono::seconds(15);
+            }
+            flush(net::after_ms(30));
+            return ping_deadline_ ? std::min(*ping_deadline_, net::after_ms(100))
+                                  : std::min(last_receive_ + period, net::after(sample));
+        } catch (const NetError& e) {
+            // Do not block active callers on the timer's turn. The normal
+            // write path already marks a failed carrier write as fatal.
+            return e.timeout() ? std::optional<Deadline>{net::after_ms(50)} : std::nullopt;
+        }
+    }
+
     bool recv_turn(Deadline dl) {
         try {
             recv_once(std::min(dl, net::after_ms(20)));
@@ -886,6 +930,10 @@ private:
     }
     static int on_frame(nghttp2_session*, const nghttp2_frame* frame, void* user) {
         auto* self = static_cast<H2Conn*>(user);
+        self->last_receive_ = net::Clock::now();
+        if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) &&
+            std::memcmp(frame->ping.opaque_data, kIdlePing.data(), kIdlePing.size()) == 0)
+            self->ping_deadline_.reset();
         if (frame->hd.type == NGHTTP2_GOAWAY) self->goaway_ = true;
         if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
             (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
@@ -924,6 +972,10 @@ private:
     std::string wbuf_;
     std::map<std::int32_t, State> streams_;
     bool dead_ = false, goaway_ = false;
+    static constexpr std::array<std::uint8_t, 8> kIdlePing{'x', 'h', 't', 't', 'p', '-', 'k', 'a'};
+    Deadline last_receive_ = net::Clock::now();
+    std::optional<Deadline> ping_deadline_;
+    ConnectionTimer timer_;
 };
 
 class H2Exchange final : public Exchange {
@@ -950,10 +1002,16 @@ private:
 class H2Transport final : public Transport {
 public:
     explicit H2Transport(Endpoint e) : e_(std::move(e)) {}
+    H2Transport(Endpoint e, StreamPtr warm, Deadline dl)
+        : e_(std::move(e)), conn_(std::make_shared<H2Conn>(std::move(warm), dl)) {}
     ExchangePtr start(const Request& r, Deadline dl) override {
         std::unique_lock lk(mu_, dl);
         if (!lk.owns_lock()) throw NetError(NetError::Kind::Timeout, "xhttp: h2 transport deadline");
-        if (!conn_ || !conn_->usable(dl)) conn_ = std::make_shared<H2Conn>(connect_endpoint(e_, dl), dl);
+        if (!conn_ || !conn_->usable(dl)) {
+            auto conn = std::make_shared<H2Conn>(connect_endpoint(e_, dl), dl);
+            conn->start_keepalive(e_.keep_alive);
+            conn_ = std::move(conn);
+        }
         const auto id = conn_->submit(r, dl);
         return std::make_unique<H2Exchange>(conn_, id);
     }
@@ -974,6 +1032,9 @@ struct H1Conn {
 class H1Pool {
 public:
     explicit H1Pool(Endpoint e) : e_(std::move(e)) {}
+    H1Pool(Endpoint e, StreamPtr warm) : e_(std::move(e)) {
+        idle_.push_back(std::make_unique<H1Conn>(H1Conn{std::move(warm), {}}));
+    }
     std::unique_ptr<H1Conn> take(Deadline dl) {
         for (;;) {
             std::unique_ptr<H1Conn> c;
@@ -1223,6 +1284,7 @@ private:
 class H1Transport final : public Transport {
 public:
     explicit H1Transport(Endpoint e) : pool_(std::make_shared<H1Pool>(std::move(e))) {}
+    H1Transport(Endpoint e, StreamPtr warm) : pool_(std::make_shared<H1Pool>(std::move(e), std::move(warm))) {}
     ExchangePtr start(const Request& r, Deadline dl) override {
         return std::make_unique<H1Exchange>(pool_, pool_->take(dl), r, dl);
     }
@@ -1259,7 +1321,7 @@ public:
     ExchangePtr start(const Request& r, Deadline dl) override {
         std::unique_lock lk(mu_, dl);
         if (!lk.owns_lock()) throw NetError(NetError::Kind::Timeout, "xhttp: h3 transport deadline");
-        if (!conn_ || !conn_->usable()) conn_ = h3::connect(e_.opts, e_.server, e_.port, e_.tls, dl);
+        if (!conn_ || !conn_->usable()) conn_ = h3::connect(e_.opts, e_.server, e_.port, e_.tls, e_.keep_alive, dl);
         h3::Head head;
         head.method = r.method;
         head.authority = r.authority;
@@ -1586,6 +1648,7 @@ std::optional<ReuseConfig> read_reuse(const Opts& r) {
         checked_range(r.str("c-max-reuse-times"), "0", "c-max-reuse-times"),
         checked_range(r.str("h-max-request-times"), "0", "h-max-request-times"),
         checked_range(r.str("h-max-reusable-secs"), "0", "h-max-reusable-secs"),
+        r.integer("h-keep-alive-period"),
     };
 }
 
@@ -1602,7 +1665,8 @@ Version version_of(const std::vector<std::string>& alpn) {
     return Version::H2;
 }
 
-Endpoint make_endpoint(const Opts& o, const std::string& server, std::uint16_t port, TlsConfig tls) {
+Endpoint make_endpoint(const Opts& o, const std::string& server, std::uint16_t port, TlsConfig tls,
+                       const std::optional<ReuseConfig>& reuse) {
     Endpoint e;
     e.opts = o;
     e.server = server;
@@ -1616,6 +1680,11 @@ Endpoint make_endpoint(const Opts& o, const std::string& server, std::uint16_t p
         tls.alpn = {"h2"};
     }
     e.tls = std::move(tls);
+    const auto period = reuse ? reuse->h_keep_alive_period : 0;
+    // mihomo's HTTP/1.1 transport has no periodic protocol PING.
+    if (e.version != Version::H1 && period >= 0)
+        e.keep_alive = std::chrono::seconds(period ? std::min<std::int64_t>(period, INT32_MAX)
+                                                  : (e.version == Version::H3 ? 10 : 45));
     return e;
 }
 
@@ -1626,9 +1695,8 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
     Plan p;
     p.upload = read_config(x);
     p.upload.host = request_host(p.upload.host, o.str("servername"), server);
-    p.up = make_endpoint(o, server, port, tls);
-
     p.up_reuse = read_reuse(x.sub("reuse-settings"));
+    p.up = make_endpoint(o, server, port, tls, p.up_reuse);
     const YAML::Node ds = x.valid() ? x.node()["download-settings"] : YAML::Node();
     const bool has_download = ds.IsDefined() && !ds.IsNull();
     if (has_download) {
@@ -1662,7 +1730,7 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
         dc.host = request_host(d.has("host") ? d.str("host") : x.str("host"), mo.str("servername"), dserver);
         p.down_reuse = read_reuse(d.sub("reuse-settings"));
         if (!p.down_reuse) p.down_reuse = p.up_reuse;
-        p.down = make_endpoint(mo, dserver, static_cast<std::uint16_t>(mo.integer("port")), std::move(dtls));
+        p.down = make_endpoint(mo, dserver, static_cast<std::uint16_t>(mo.integer("port")), std::move(dtls), p.down_reuse);
         p.download_cfg = std::move(dc);
     }
 
@@ -1718,5 +1786,81 @@ StreamPtr Client::dial(Deadline dl) const {
 }
 
 StreamPtr dial(const Plan& p, Deadline dl) { return Client(p).dial(dl); }
+
+namespace {
+
+class PostResponse final : public net::Stream {
+public:
+    explicit PostResponse(ExchangePtr exchange) : exchange_(std::move(exchange)) {}
+    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        if (!n) return 0;
+        if (!exchange_) throw NetError(NetError::Kind::Closed, "http: POST response closed");
+        return exchange_->read(buf, n, dl);
+    }
+    void write_all(const void*, std::size_t, Deadline) override { fail("http: POST response is read-only"); }
+    void close() override { exchange_.reset(); }
+    std::string remote_address() const override { return exchange_ ? exchange_->remote_address() : std::string(); }
+
+private:
+    ExchangePtr exchange_;
+};
+
+}  // namespace
+
+struct PostClient::State {
+    State(Endpoint e, std::size_t lanes) : endpoint(std::move(e)), h2_lanes(lanes) {}
+    Endpoint endpoint;
+    std::size_t h2_lanes;
+    std::vector<TransportPtr> transports;
+    std::size_t next = 0;
+    std::timed_mutex mu;
+
+    TransportPtr take(Deadline dl) {
+        std::unique_lock lk(mu, dl);
+        if (!lk.owns_lock()) throw NetError(NetError::Kind::Timeout, "http: POST transport deadline");
+        if (transports.empty()) {
+            auto initial = connect_endpoint(endpoint, dl);
+            auto selected = endpoint;
+            const auto* tls = dynamic_cast<net::TlsConn*>(initial.get());
+            if (selected.version == Version::H1 || (tls && tls->negotiated_alpn() != "h2")) {
+                if (tls && !tls->negotiated_alpn().empty() && tls->negotiated_alpn() != "http/1.1")
+                    fail("http: unusable ALPN " + tls->negotiated_alpn());
+                selected.tls.alpn = {"http/1.1"};
+                transports.push_back(std::make_shared<H1Transport>(std::move(selected), std::move(initial)));
+            } else {
+                // Build the pool before publishing it so an exception
+                // leaves the next POST free to try again.
+                selected.tls.alpn = {"h2"};
+                std::vector<TransportPtr> h2;
+                h2.push_back(std::make_shared<H2Transport>(selected, std::move(initial), dl));
+                for (std::size_t i = 1; i < h2_lanes; ++i)
+                    h2.push_back(std::make_shared<H2Transport>(selected));
+                transports = std::move(h2);
+            }
+        }
+        auto result = transports[next];
+        next = (next + 1) % transports.size();
+        return result;
+    }
+};
+
+PostClient::PostClient(Endpoint endpoint, std::size_t h2_pool_size)
+    : state_(std::make_unique<State>(std::move(endpoint), h2_pool_size)) {}
+PostClient::~PostClient() = default;
+
+PostClient::Response PostClient::post(const std::string& authority, const std::string& request_target,
+                                     const std::vector<std::pair<std::string, std::string>>& headers,
+                                     std::string body, Deadline dl) {
+    Request req;
+    req.method = "POST";
+    req.authority = authority;
+    req.path = request_target;
+    for (const auto& [name, value] : headers) req.headers.add(name, value);
+    req.body = Request::Body::Fixed;
+    req.fixed = std::move(body);
+    auto response = state_->take(dl)->start(req, dl);
+    const int status = response->status(dl);
+    return {status, std::make_unique<PostResponse>(std::move(response))};
+}
 
 }  // namespace ms::proxy::xhttp

@@ -47,6 +47,6 @@ std::string encode_headers(const Head& head);
 int decode_status(std::string_view section);
 
 std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server, std::uint16_t port,
-                                    const TlsConfig& tls, Deadline dl);
+                                    const TlsConfig& tls, std::chrono::seconds keep_alive, Deadline dl);
 
 }  // namespace ms::proxy::xhttp::h3

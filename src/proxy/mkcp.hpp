@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 
 #include "proxy/base.hpp"
 
@@ -21,6 +23,22 @@ struct Config {
 
 // Reads mkcp-opts (zero or missing values take mihomo's defaults).
 Config parse(const Opts& o);
+// Same fields, when KCP options are nested under another transport.
+Config parse_kcp(const Opts& k);
+
+// mKCP preserves its datagram boundaries even when carried over HTTP.
+// Calls to send and receive can run on different threads. A failed send
+// or a receive with no datagram is treated as packet loss by mKCP.
+class DatagramIo {
+public:
+    virtual ~DatagramIo() = default;
+    virtual bool send(std::string_view data) = 0;
+    virtual std::size_t receive(void* buf, std::size_t n, Deadline dl) = 0;
+    virtual void stop() noexcept = 0;
+    virtual std::string remote_address() const = 0;
+};
+
+StreamPtr dial(std::unique_ptr<DatagramIo> io, const Config& cfg);
 // A reliable byte stream over a new UDP association with host:port.
 StreamPtr dial(const std::string& host, std::uint16_t port, const Config& cfg, Deadline dl, const Opts& o);
 

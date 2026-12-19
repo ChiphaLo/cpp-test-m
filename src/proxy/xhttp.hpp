@@ -99,10 +99,12 @@ struct Endpoint {
     std::uint16_t port = 0;
     TlsConfig tls;
     Version version = Version::H2;
+    std::chrono::seconds keep_alive{0};  // 0 disables active maintenance
 };
 
 struct ReuseConfig {
     Range max_concurrency, max_connections, c_max_reuse_times, h_max_request_times, h_max_reusable_secs;
+    std::int64_t h_keep_alive_period = 0;  // 0 means HTTP-version default; negative disables
 };
 
 struct Plan {
@@ -135,5 +137,25 @@ private:
 
 // One-shot transport helper for callers that do not own a client.
 StreamPtr dial(const Plan& plan, Deadline dl);
+
+// Binary fixed-body POSTs used by Mekya. Select HTTP/2 (including h2c)
+// or HTTP/1.1 from the proxy's ALPN and return a readable response body.
+class PostClient {
+public:
+    struct Response {
+        int status;
+        StreamPtr body;
+    };
+
+    PostClient(Endpoint endpoint, std::size_t h2_pool_size);
+    ~PostClient();
+    Response post(const std::string& authority, const std::string& request_target,
+                  const std::vector<std::pair<std::string, std::string>>& headers,
+                  std::string body, Deadline dl);
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 }  // namespace ms::proxy::xhttp

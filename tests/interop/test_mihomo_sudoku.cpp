@@ -3,7 +3,10 @@
 // UDP over the stream and private-key client material.
 #include "mihomo_harness.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <future>
+#include <mutex>
 
 using interop::run_case;
 
@@ -15,6 +18,124 @@ std::string sudoku_in(const std::string& extra = {}, const std::string& key = "s
 
 std::string sudoku_out(const std::string& extra = {}, const std::string& key = "sudoku-test-key") {
     return "{name: s, type: sudoku, server: 127.0.0.1, port: {PORT}, key: " + key + ", udp: true" + extra + "}";
+}
+
+class HttpMaskRelay {
+public:
+    HttpMaskRelay(std::uint16_t upstream, bool keepalive = false)
+        : upstream_(upstream), keepalive_(keepalive), server_([this](auto& client) { handle(client); }) {}
+    std::uint16_t port() const { return server_.port(); }
+    unsigned pulls() const { return pulls_; }
+    void cut_first_pull() { should_cut_ = true; }
+    bool cut() const { return cut_; }
+    auto authorizations() const {
+        std::scoped_lock lock(mu_);
+        return authorizations_;
+    }
+    auto pull_targets() const {
+        std::scoped_lock lock(mu_);
+        return pull_targets_;
+    }
+    auto upload_sockets() const {
+        std::scoped_lock lock(mu_);
+        return upload_sockets_;
+    }
+
+private:
+    static std::size_t length(const std::string& head) {
+        const auto lower = ms::proxy::lower(head);
+        const auto start = lower.find("\r\ncontent-length:");
+        if (start == std::string::npos) return 0;
+        const auto first = lower.find_first_not_of(" \t", start + 17);
+        if (first == std::string::npos) return 0;
+        auto end = lower.find("\r\n", first);
+        if (end == std::string::npos) end = lower.size();
+        std::size_t n = 0;
+        const auto r = std::from_chars(lower.data() + first, lower.data() + end, n);
+        if (r.ec != std::errc{} || n > 1024 * 1024) throw std::runtime_error("bad relay content length");
+        return n;
+    }
+
+    void handle(ms::net::Stream& client) {
+        const auto socket = ++connections_;
+        for (;;) {
+            const auto head = testsupport::read_http_head(client);
+            if (head.empty()) return;
+            std::string method, target;
+            std::istringstream line(head);
+            line >> method >> target;
+            const auto dl = ms::net::after_ms(6000);
+            std::string request_body(length(head), '\0');
+            if (!request_body.empty()) client.read_exact(request_body.data(), request_body.size(), dl);
+            auto upstream = ms::net::tcp_connect("127.0.0.1", upstream_, dl);
+            upstream->write_all(head + request_body, dl);
+            if (method == "GET" && target.starts_with("/stream?")) {
+                const auto k = ++pull_requests_;
+                const auto response = testsupport::read_http_head(*upstream);
+                if (response.empty()) return;
+                client.write_all(response, dl);
+                {
+                    std::scoped_lock lock(mu_);
+                    pull_targets_.push_back(target);
+                }
+                ++pulls_;
+                char buf[16384];
+                while (ms::net::Clock::now() < dl) {
+                    if (k == 1 && should_cut_) {
+                        // Both sockets are owned by this handler. Only cut the
+                        // first response; never reconnect the upstream session.
+                        upstream->close();
+                        client.close();
+                        cut_ = true;
+                        return;
+                    }
+                    try {
+                        const auto n = upstream->read_some(buf, sizeof buf, ms::net::after_ms(20));
+                        if (!n) return;
+                        client.write_all(buf, n, dl);
+                    } catch (const ms::net::NetError& e) {
+                        if (!e.timeout()) throw;
+                    }
+                }
+                return;
+            }
+            auto response = testsupport::read_http_head(*upstream);
+            if (response.empty()) return;
+            std::string body(length(response), '\0');
+            if (!body.empty()) upstream->read_exact(body.data(), body.size(), dl);
+            if (method == "GET" && target == "/session") {
+                std::scoped_lock lock(mu_);
+                authorizations_.emplace_back(socket, body);
+            }
+            if (method == "POST" && target.find("&seq=") != std::string::npos) {
+                std::scoped_lock lock(mu_);
+                upload_sockets_.push_back(socket);
+            }
+            const auto close = response.find("\r\nConnection: close\r\n");
+            const bool reuse = keepalive_ && close != std::string::npos &&
+                               head.find("\r\nConnection: keep-alive\r\n") != std::string::npos;
+            if (reuse) response.replace(close, std::string_view("\r\nConnection: close\r\n").size(),
+                                        "\r\nConnection: keep-alive\r\n");
+            client.write_all(response + body, dl);
+            if (!reuse) return;
+        }
+    }
+
+    std::uint16_t upstream_;
+    bool keepalive_;
+    std::atomic<unsigned> connections_{0}, pull_requests_{0}, pulls_{0};
+    std::atomic<bool> should_cut_{false}, cut_{false};
+    mutable std::mutex mu_;
+    std::vector<std::pair<unsigned, std::string>> authorizations_;
+    std::vector<std::string> pull_targets_;
+    std::vector<unsigned> upload_sockets_;
+    testsupport::TestServer server_;
+};
+
+bool wait_for(const std::function<bool()>& predicate) {
+    const auto dl = ms::net::after_ms(2000);
+    while (!predicate() && ms::net::Clock::now() < dl) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return predicate();
 }
 
 }  // namespace
@@ -86,6 +207,75 @@ TEST(MihomoSudoku, HttpMaskAutoFallsBackToPoll) {
 TEST(MihomoSudoku, HttpMaskWebsocket) {
     run_case({"sudoku-ws", sudoku_in(", http-mask-mode: ws, path-root: edge"),
               sudoku_out(", httpmask: {mode: ws, path-root: /edge/, host: edge.test}"), true, 65537});
+}
+
+TEST(MihomoSudoku, HttpMaskRecoversInterruptedPullOnSameSession) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    for (const auto* mode : {"stream", "poll"}) {
+        SCOPED_TRACE(mode);
+        const auto option = std::string(", http-mask-mode: ") + mode;
+        const auto port = interop::free_port();
+        interop::MihomoServer origin({interop::replace_all(sudoku_in(option), "{PORT}", std::to_string(port))});
+        ASSERT_TRUE(origin.ready()) << origin.log_text();
+        HttpMaskRelay relay(port);
+        testsupport::TestServer target([&](ms::net::Stream& stream) {
+            const auto dl = ms::net::after_ms(5500);
+            char ping[4];
+            stream.read_exact(ping, sizeof ping, dl);
+            stream.write_all(ping, sizeof ping, dl);
+            if (wait_for([&] { return relay.pulls() >= 2; })) stream.write_all("second", dl);
+        });
+        std::string err;
+        auto outbound = ms::proxy::make_outbound(YAML::Load(interop::replace_all(
+            sudoku_out(option), "{PORT}", std::to_string(relay.port()))), err);
+        ASSERT_TRUE(outbound) << err;
+        const auto dl = ms::net::after_ms(5000);
+        auto stream = outbound->dial("127.0.0.1", target.port(), dl);
+        stream->write_all("ping", dl);
+        std::string first(4, '\0');
+        stream->read_exact(first.data(), first.size(), dl);
+        ASSERT_EQ(first, "ping");
+        relay.cut_first_pull();
+        ASSERT_TRUE(wait_for([&] { return relay.cut(); }));
+        std::string second(6, '\0');
+        stream->read_exact(second.data(), second.size(), dl);
+        EXPECT_EQ(second, "second");
+        char eof;
+        EXPECT_EQ(stream->read_some(&eof, 1, dl), 0u);
+        EXPECT_EQ(relay.authorizations().size(), 1u);
+        const auto pulls = relay.pull_targets();
+        ASSERT_GE(pulls.size(), 2u);
+        EXPECT_EQ(pulls[0], pulls[1]);  // same token, new HTTP connection
+    }
+}
+
+TEST(MihomoSudoku, HttpMaskMultiplexAutoReusesHttpButNotSudokuSession) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    const std::string option = ", http-mask-mode: stream";
+    interop::MihomoServer origin({interop::replace_all(sudoku_in(option), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(origin.ready()) << origin.log_text();
+    HttpMaskRelay relay(port, true);
+    std::string err;
+    auto outbound = ms::proxy::make_outbound(YAML::Load(interop::replace_all(
+        sudoku_out(option + ", multiplex: auto"), "{PORT}", std::to_string(relay.port()))), err);
+    ASSERT_TRUE(outbound) << err;
+    auto echo = interop::echo_server();
+    auto dl = ms::net::after_ms(5000);
+    auto a = outbound->dial("127.0.0.1", echo->port(), dl);
+    const auto first_uploads = relay.upload_sockets();
+    auto b = outbound->dial("127.0.0.1", echo->port(), dl);
+    const auto exchanges = relay.authorizations();
+    ASSERT_EQ(exchanges.size(), 2u);
+    // The first authorization socket may still carry its open pull. The
+    // second authorization should be able to reuse a completed first upload.
+    EXPECT_NE(std::find(first_uploads.begin(), first_uploads.end(), exchanges[1].first), first_uploads.end());
+    EXPECT_NE(exchanges[0].second, exchanges[1].second);  // independent authorization tokens
+    a->close();
+    b->write_all("still open", dl);
+    std::string echoed(10, '\0');
+    b->read_exact(echoed.data(), echoed.size(), dl);
+    EXPECT_EQ(echoed, "still open");
 }
 
 TEST(MihomoSudoku, MultiplexSharesOneCarrier) {

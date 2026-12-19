@@ -1,6 +1,7 @@
 #include "proxy/protocols.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -72,22 +73,30 @@ void read_response(net::Stream& s, Deadline dl) {
 class GostRelayPacketConn final : public net::PacketConn {
 public:
     using Open = std::function<StreamPtr(const net::Endpoint&, Deadline)>;
-    explicit GostRelayPacketConn(Open open) : open_(std::move(open)) {}
+    GostRelayPacketConn(Open open, net::Network family) : open_(std::move(open)), family_(family) {}
     void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
+        std::lock_guard lock(write_mu_);
+        if (closed_) throw NetError(NetError::Kind::Closed, "gost-relay: UDP association closed");
+        if (n > 65535) fail("gost-relay: UDP packet too large");
         if (!stream_) {
-            target_ = to;
+            if (to.host.empty() || to.port == 0) fail("gost-relay: invalid target address");
+            // Mihomo resolves UDP targets before constructing the relay
+            // association; TCP CONNECT still passes domain names through.
+            auto ips = net::resolve_system(to.host, family_, dl);
+            if (ips.empty()) throw NetError(NetError::Kind::Resolve, "gost-relay: UDP target has no IP address");
+            target_ = {std::move(ips.front()), to.port};
             stream_ = open_(target_, dl);
-        } else if (to.host != target_.host || to.port != target_.port) {
+            original_host_ = to.host;
+        } else if ((to.host != original_host_ && to.host != target_.host) || to.port != target_.port) {
             fail("gost-relay: UDP association is bound to its initial destination");
         }
-        if (n > 65535) fail("gost-relay: UDP packet too large");
-        std::lock_guard lock(write_mu_);
         std::string header;
         put_be16(header, static_cast<std::uint16_t>(n));
         stream_->write_all(header, dl);
         stream_->write_all(buf, n, dl);
     }
     std::size_t recv_from(void* buf, std::size_t n, net::Endpoint& from, Deadline dl) override {
+        if (closed_) throw NetError(NetError::Kind::Closed, "gost-relay: UDP association closed");
         if (!stream_) fail("gost-relay: UDP packet sent before receive");
         char header[2];
         stream_->read_exact(header, sizeof header, dl);
@@ -99,12 +108,19 @@ public:
         from = target_;
         return copied;
     }
-    void close() override { stream_->close(); }
+    void close() override {
+        std::lock_guard lock(write_mu_);
+        if (closed_.exchange(true)) return;
+        if (stream_) stream_->close();
+    }
 
 private:
     Open open_;
+    net::Network family_;
     StreamPtr stream_;
     net::Endpoint target_;
+    std::string original_host_;
+    std::atomic<bool> closed_{false};
     std::mutex write_mu_;
 };
 
@@ -131,7 +147,7 @@ public:
                                                         const net::Endpoint& target, Deadline packet_dl) {
             return open_relay_connection(opts, tls, relay_server, relay_port, mux, true,
                                          forward ? std::string{} : relay_target(target.host, target.port), packet_dl);
-        });
+        }, dial_options(opts).network);
     }
 
 private:

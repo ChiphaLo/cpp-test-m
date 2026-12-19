@@ -1164,7 +1164,10 @@ OutboundPtr make_sudoku(const Opts& o, std::string& err) {
             throw std::runtime_error("invalid multiplex: \"" + multiplex + "\", must be one of: off, auto, on");
         ob->multiplex = multiplex == "on";
         ob->http_mask = !disable_mask;
-        ob->mask = {mask_mode, path_root, mask_host, mask_tls};
+        ob->mask = {mask_mode, path_root, mask_host, mask_tls, {}};
+        if (ob->http_mask && multiplex == "auto" &&
+            (mask_mode == "stream" || mask_mode == "poll" || mask_mode == "auto"))
+            ob->mask.client = sudoku::make_http_mask_client();
 
         const std::string method = o.str("aead-method", "chacha20-poly1305");
         if (method != "aes-128-gcm" && method != "chacha20-poly1305" && method != "none")

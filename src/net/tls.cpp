@@ -4,6 +4,11 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+#include <openssl/ech.h>
+#include <openssl/sslerr.h>
+#define MIAOSPEED_TCP_TLS_ECH 1
+#endif
 #include <arpa/inet.h>
 
 #include <cctype>
@@ -36,6 +41,14 @@ void load_embedded_roots(X509_STORE* store) {
 }
 
 }  // namespace
+
+bool tls_ech_available() {
+#ifdef MIAOSPEED_TCP_TLS_ECH
+    return true;
+#else
+    return false;
+#endif
+}
 
 SSL_CTX* client_tls_context(bool embedded_only) {
     static std::once_flag once[2];
@@ -87,13 +100,29 @@ public:
         wbio_ = wbio.get();
         SSL_set_bio(ssl_, rbio.release(), wbio.release());
         SSL_set_connect_state(ssl_);
+        ech_ = !opt.ech_config_list.empty();
+        if (ech_ && (!opt.cert_pem.empty() || !opt.key_pem.empty()))
+            throw NetError(NetError::Kind::Protocol, "ECH: client certificates are unsupported");
+        if (ech_ && (opt.sni.empty() || opt.sni.find('\0') != std::string::npos || opt.tls12_max))
+            throw NetError(NetError::Kind::Protocol, "ECH: a server name and TLS 1.3 are required");
         if (opt.tls13_only) SSL_set_min_proto_version(ssl_, TLS1_3_VERSION);
         if (opt.tls12_max) SSL_set_max_proto_version(ssl_, TLS1_2_VERSION);
         record_mode_ = opt.record_at_a_time;
         pin_ = opt.pin_sha256;
         if (!opt.cert_pem.empty() && !opt.key_pem.empty()) load_client_cert(opt.cert_pem, opt.key_pem);
         if (!opt.sni.empty()) {
-            SSL_set_tlsext_host_name(ssl_, opt.sni.c_str());
+            if (SSL_set_tlsext_host_name(ssl_, opt.sni.c_str()) != 1 && ech_)
+                throw NetError(NetError::Kind::Protocol, "ECH: cannot configure the inner server name");
+        }
+        if (ech_) {
+#ifdef MIAOSPEED_TCP_TLS_ECH
+            if (SSL_set_min_proto_version(ssl_, TLS1_3_VERSION) != 1 ||
+                SSL_set1_ech_config_list(ssl_, reinterpret_cast<const unsigned char*>(opt.ech_config_list.data()),
+                                        opt.ech_config_list.size()) != 1)
+                throw NetError(NetError::Kind::Protocol, "ECH: cannot configure the ECHConfigList");
+#else
+            throw NetError(NetError::Kind::Protocol, "ECH: native support requires OpenSSL 4 with ECH enabled");
+#endif
         }
         if (opt.verify || !opt.verify_name.empty()) {
             SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
@@ -133,13 +162,21 @@ public:
 
     void handshake(Deadline dl) {
         for (;;) {
+            ERR_clear_error();
             int r = SSL_do_handshake(ssl_);
+            const int err = SSL_get_error(ssl_, r);
+#ifdef MIAOSPEED_TCP_TLS_ECH
+            if (ech_ && err == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_ECH_REQUIRED)
+                throw NetError(NetError::Kind::Protocol, "ECH: the server rejected the encrypted ClientHello");
+#endif
             flush(dl);
             if (r == 1) {
+#ifdef MIAOSPEED_TCP_TLS_ECH
+                if (ech_) require_accepted_ech();
+#endif
                 check_tls_pin(ssl_, pin_);
                 return;
             }
-            int err = SSL_get_error(ssl_, r);
             if (err == SSL_ERROR_WANT_READ) {
                 if (!fill(dl)) throw NetError(NetError::Kind::Closed, "tls handshake: EOF");
                 continue;
@@ -241,6 +278,21 @@ public:
     }
 
 private:
+#ifdef MIAOSPEED_TCP_TLS_ECH
+    void require_accepted_ech() {
+        char* inner = nullptr;
+        char* outer = nullptr;
+        const auto status = SSL_ech_get1_status(ssl_, &inner, &outer);
+        OPENSSL_free(inner);
+        OPENSSL_free(outer);
+        // BAD_NAME still means ECH itself succeeded. Accept it only when
+        // PKI verification was explicitly disabled or replaced by a pin.
+        const bool verify = SSL_get_verify_mode(ssl_) & SSL_VERIFY_PEER;
+        if (status != SSL_ECH_STATUS_SUCCESS && (verify || status != SSL_ECH_STATUS_BAD_NAME))
+            throw NetError(NetError::Kind::Protocol, "ECH: the server rejected the encrypted ClientHello");
+    }
+#endif
+
     void load_client_cert(const std::string& cert, const std::string& key) {
         BIO* cb = BIO_new_mem_buf(cert.data(), static_cast<int>(cert.size()));
         X509* x = PEM_read_bio_X509(cb, nullptr, nullptr, nullptr);
@@ -291,6 +343,7 @@ private:
     BIO* rbio_ = nullptr;
     BIO* wbio_ = nullptr;
     bool record_mode_ = false;
+    bool ech_ = false;
     std::string pending_;
     std::string pin_;
 };

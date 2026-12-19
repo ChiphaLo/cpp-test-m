@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <random>
@@ -34,7 +35,6 @@ class LossyRelay {
 public:
     LossyRelay(std::uint16_t target, double loss) : loss_(loss) {
         fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-        up_ = ::socket(AF_INET, SOCK_DGRAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -42,56 +42,81 @@ public:
         socklen_t len = sizeof a;
         ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len);
         port_ = ntohs(a.sin_port);
-        sockaddr_in t{};
-        t.sin_family = AF_INET;
-        t.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        t.sin_port = htons(target);
-        ::connect(up_, reinterpret_cast<sockaddr*>(&t), sizeof t);
+        target_.sin_family = AF_INET;
+        target_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        target_.sin_port = htons(target);
         thread_ = std::thread([this] { run(); });
     }
     ~LossyRelay() {
         stop_ = true;
         thread_.join();
         ::close(fd_);
-        ::close(up_);
     }
     std::uint16_t port() const { return port_; }
     int dropped() const { return dropped_; }
+    std::size_t underlays() const { return underlays_; }
+    void loss(double value) { loss_ = value; }
 
 private:
+    struct Lane {
+        sockaddr_in client;
+        int upstream;
+    };
+
     void run() {
         std::mt19937 rng(12345);
         std::uniform_real_distribution<double> u(0, 1);
-        sockaddr_in client{};
-        socklen_t clen = 0;
+        std::vector<Lane> lanes;
         char buf[65536];
         while (!stop_) {
-            pollfd fds[2] = {{fd_, POLLIN, 0}, {up_, POLLIN, 0}};
-            if (::poll(fds, 2, 50) <= 0) continue;
+            std::vector<pollfd> fds{{fd_, POLLIN, 0}};
+            for (const auto& lane : lanes) fds.push_back({lane.upstream, POLLIN, 0});
+            if (::poll(fds.data(), fds.size(), 50) <= 0) continue;
             if (fds[0].revents & POLLIN) {
-                clen = sizeof client;
+                sockaddr_in client{};
+                socklen_t clen = sizeof client;
                 const auto n = ::recvfrom(fd_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&client), &clen);
-                if (n > 0 && u(rng) >= loss_)
-                    ::send(up_, buf, static_cast<std::size_t>(n), 0);
-                else if (n > 0)
-                    ++dropped_;
+                if (n > 0) {
+                    auto it = std::find_if(lanes.begin(), lanes.end(), [&](const Lane& lane) {
+                        return lane.client.sin_port == client.sin_port &&
+                               lane.client.sin_addr.s_addr == client.sin_addr.s_addr;
+                    });
+                    if (it == lanes.end()) {
+                        const int up = ::socket(AF_INET, SOCK_DGRAM, 0);
+                        if (up < 0) continue;
+                        if (::connect(up, reinterpret_cast<sockaddr*>(&target_), sizeof target_) != 0) {
+                            ::close(up);
+                            continue;
+                        }
+                        lanes.push_back({client, up});
+                        underlays_ = lanes.size();
+                        it = std::prev(lanes.end());
+                    }
+                    if (u(rng) >= loss_.load()) ::send(it->upstream, buf, static_cast<std::size_t>(n), 0);
+                    else ++dropped_;
+                }
             }
-            if (fds[1].revents & POLLIN) {
-                const auto n = ::recv(up_, buf, sizeof buf, 0);
-                if (n > 0 && clen && u(rng) >= loss_)
-                    ::sendto(fd_, buf, static_cast<std::size_t>(n), 0, reinterpret_cast<sockaddr*>(&client), clen);
-                else if (n > 0)
-                    ++dropped_;
+            for (std::size_t i = 1; i < fds.size(); ++i) {
+                if (!(fds[i].revents & POLLIN)) continue;
+                auto& lane = lanes[i - 1];
+                const auto n = ::recv(lane.upstream, buf, sizeof buf, 0);
+                if (n > 0 && u(rng) >= loss_.load())
+                    ::sendto(fd_, buf, static_cast<std::size_t>(n), 0,
+                             reinterpret_cast<sockaddr*>(&lane.client), sizeof lane.client);
+                else if (n > 0) ++dropped_;
             }
         }
+        for (const auto& lane : lanes) ::close(lane.upstream);
     }
 
-    double loss_;
-    int fd_ = -1, up_ = -1;
+    std::atomic<double> loss_;
+    int fd_ = -1;
+    sockaddr_in target_{};
     std::uint16_t port_ = 0;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<int> dropped_{0};
+    std::atomic<std::size_t> underlays_{0};
 };
 
 }  // namespace
@@ -117,6 +142,11 @@ TEST(MihomoMieru, UdpUnderlayWithLoss) {
 
 TEST(MihomoMieru, TcpUnderlay) {
     run_case({"mieru-tcp", mieru_in("TCP"), mieru_out("TCP"), true, 4 * 1024 * 1024});
+}
+
+TEST(MihomoMieru, TcpFragmentedSessionFrames) {
+    const std::string pattern = ", traffic-pattern: GgQIARAL";  // enabled, max sleep 11 ms
+    run_case({"mieru-tcp-fragment", mieru_in("TCP", pattern), mieru_out("TCP", pattern), true, 128 * 1024});
 }
 
 TEST(MihomoMieru, TcpMultiplexingSharesAuthenticatedCarrier) {
@@ -187,6 +217,76 @@ TEST(MihomoMieru, TcpMultiplexingSharesAuthenticatedCarrier) {
 
 TEST(MihomoMieru, UdpUnderlay) {
     run_case({"mieru-udp", mieru_in("UDP"), mieru_out("UDP"), true, 4 * 1024 * 1024});
+}
+
+TEST(MihomoMieru, UdpMultiplexingSharesSocketAndIsolatesStreamsUnderLoss) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    const std::string traffic = ", traffic-pattern: MgQIBBAwIggIARABGAQgCioECBQQKA==";
+    interop::MihomoServer server({interop::replace_all(mieru_in("UDP", traffic), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    LossyRelay relay(port, 0);
+    std::string err;
+    const auto opts = mieru_out("UDP", traffic + ", multiplexing: MULTIPLEXING_HIGH");
+    auto outbound = ms::proxy::make_outbound(
+        YAML::Load(interop::replace_all(opts, "{PORT}", std::to_string(relay.port()))), err);
+    ASSERT_TRUE(outbound) << err;
+    auto echo = interop::echo_server();
+    const auto dl = ms::net::after_ms(42000);
+    std::vector<ms::net::StreamPtr> streams;
+    for (int i = 0; i < 12; ++i) {
+        try {
+            streams.push_back(outbound->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000)));
+        } catch (const std::exception& e) {
+            FAIL() << "opening stream " << i << " after " << relay.underlays() << " carriers: "
+                   << e.what() << "\n" << server.log_text();
+        }
+    }
+    ASSERT_GE(relay.underlays(), 1u);
+    ASSERT_LT(relay.underlays(), streams.size());
+    relay.loss(0.04);
+    // At least two live sessions share a source port. Close each session in
+    // turn and check every survivor so a shared sibling is necessarily tested.
+    for (std::size_t first = 0; first < streams.size(); ++first) {
+        std::vector<std::future<bool>> echoes;
+        for (std::size_t i = first; i < streams.size(); ++i) {
+            echoes.push_back(std::async(std::launch::async, [&, i, first] {
+                auto& c = *streams[i];
+                const auto payload = std::to_string(first) + ":" + std::to_string(i) +
+                                     std::string(1700, static_cast<char>('a' + i));
+                c.write_all(payload, dl);
+                std::string got(payload.size(), '\0');
+                c.read_exact(got.data(), got.size(), dl);
+                return got == payload;
+            }));
+        }
+        for (auto& done : echoes) EXPECT_TRUE(done.get());
+        streams[first]->close();
+    }
+    EXPECT_GT(relay.dropped(), 0);
+
+    // UDP ASSOCIATE is deliberately exclusive: the pinned listener does
+    // not distinguish sessions when building its UDP NAT entry.
+    relay.loss(0);
+    interop::UdpEcho datagrams;
+    const auto before = relay.underlays();
+    std::vector<ms::net::PacketConnPtr> associations;
+    std::vector<std::future<bool>> replies;
+    for (int i = 0; i < 3; ++i) associations.push_back(outbound->listen_packet(ms::net::after_ms(5000)));
+    EXPECT_EQ(relay.underlays() - before, associations.size());
+    for (std::size_t i = 0; i < associations.size(); ++i) {
+        replies.push_back(std::async(std::launch::async, [&, i] {
+            auto& c = *associations[i];
+            const auto limit = ms::net::after_ms(5000);
+            const std::string data(1700, static_cast<char>('A' + i));
+            c.send_to(data.data(), data.size(), {"127.0.0.1", datagrams.port()}, limit);
+            ms::net::Endpoint from;
+            std::string got(data.size(), '\0');
+            return c.recv_from(got.data(), got.size(), from, limit) == data.size() &&
+                   got == data && from.port == datagrams.port();
+        }));
+    }
+    for (auto& reply : replies) EXPECT_TRUE(reply.get());
 }
 
 TEST(MihomoMieru, NoWaitHandshake) {

@@ -50,6 +50,9 @@ struct QuicOptions {
     std::string jls_username, jls_password;
     // The QUIC version to start with: 1 (RFC 9000) or 2 (RFC 9369).
     int version = 1;
+    // Optional ordered allowlist for version negotiation; when present its
+    // first entry overrides version for the initial handshake.
+    std::vector<int> versions;
     // Sends PING frames this often when idle (0: never).
     std::uint64_t keep_alive_ms = 0;
     // Server-initiated unidirectional streams are read as they arrive
@@ -108,15 +111,24 @@ public:
     struct WriteProgress {
         std::size_t bytes;
         bool wait_for_io;  // retry after I/O without a preceding flush
+        bool finished = false;  // an incremental FIN was accepted
     };
     virtual StreamPtr try_open_bidi(Deadline) { fail("quic: incremental open unsupported"); }
+    virtual StreamPtr try_open_uni(Deadline) { fail("quic: incremental open unsupported"); }
+    virtual StreamPtr try_accept_managed_uni() { fail("quic: managed uni stream unsupported"); }
     virtual WriteProgress write_some_bidi(net::Stream&, std::string_view, bool, Deadline) {
         fail("quic: incremental write unsupported");
     }
+    virtual WriteProgress write_some_uni(net::Stream&, std::string_view, bool, Deadline) {
+        fail("quic: incremental write unsupported");
+    }
+    virtual WriteProgress try_send_datagram(std::string_view, Deadline) { fail("quic: datagram polling unsupported"); }
     virtual void wait_io_only(Deadline) { fail("quic: I/O waiting unsupported"); }
     // Release an incremental stream, including unread receive credit.
     // An empty error is only for a peer FIN already consumed to EOF.
     virtual void release_stream(net::Stream&, std::optional<std::uint64_t>) {}
+    // Stop reading a managed stream without discarding its committed writes.
+    virtual void release_stream_read(net::Stream&, std::uint64_t) {}
     virtual bool alive() const { return true; }
     virtual void send_datagram(std::string_view data, Deadline dl) = 0;
     virtual std::string recv_datagram(Deadline dl) = 0;

@@ -103,10 +103,11 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
         if (!o.str("certificate").empty() || !o.str("private-key").empty())
             fail("REALITY: client certificates are unsupported");
     } else {
-        c.certificate = load_pem_option(o.str("certificate"));
-        c.private_key = load_pem_option(o.str("private-key"));
-        if (c.ech.enabled && (!c.certificate.empty() || !c.private_key.empty()))
+        const auto cert = o.str("certificate"), key = o.str("private-key");
+        if (c.ech.enabled && (!cert.empty() || !key.empty()))
             fail("ECH: client certificates are unsupported");
+        c.certificate = load_pem_option(cert);
+        c.private_key = load_pem_option(key);
     }
     return c;
 }
@@ -169,7 +170,7 @@ std::string resolve_ech(const std::string& name) {
     return list;
 }
 
-// ECH runs over minitls; OpenSSL 3.5 has no ECH client.
+// Fallback for older OpenSSL builds and explicitly selected browser profiles.
 StreamPtr ech_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     MiniTlsOptions m;
     m.sni = cfg.sni;
@@ -195,7 +196,8 @@ StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
         return tls_security_handshake(std::move(s), cfg, dl);
     }
     if (cfg.reality.enabled) return reality_handshake(std::move(s), cfg, dl);
-    if (cfg.ech.enabled) return ech_handshake(std::move(s), cfg, dl);
+    if (cfg.ech.enabled && (!net::tls_ech_available() || !cfg.client_fingerprint.empty()))
+        return ech_handshake(std::move(s), cfg, dl);
     net::TlsOptions o;
     o.sni = cfg.sni;
     o.verify_name = cfg.verify_name;
@@ -206,6 +208,7 @@ StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     o.key_pem = cfg.private_key;
     o.record_at_a_time = cfg.record_at_a_time;
     o.tls13_only = cfg.tls13_only || cfg.record_at_a_time;
+    if (cfg.ech.enabled) o.ech_config_list = ech_config_list(cfg.ech, cfg.sni);
     return net::tls_client(std::move(s), o, dl);
 }
 

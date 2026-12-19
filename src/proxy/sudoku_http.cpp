@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -13,9 +15,40 @@
 #include "proxy/transport.hpp"
 
 namespace ms::proxy::sudoku {
-namespace {
-
 using namespace std::chrono_literals;
+
+class HttpMaskClient {
+public:
+    std::unique_ptr<net::HttpConnection> take() {
+        std::scoped_lock lock(mu_);
+        expire();
+        if (idle_.empty()) return {};
+        auto conn = std::move(idle_.back().conn);
+        idle_.pop_back();
+        return conn;
+    }
+
+    void put(std::unique_ptr<net::HttpConnection> conn) {
+        if (conn->has_buffered()) return;
+        std::scoped_lock lock(mu_);
+        expire();
+        if (idle_.size() == 32) idle_.pop_front();
+        idle_.push_back({std::move(conn), net::Clock::now() + 30s});
+    }
+
+private:
+    struct Idle {
+        std::unique_ptr<net::HttpConnection> conn;
+        Deadline expires;
+    };
+    void expire() {
+        while (!idle_.empty() && idle_.front().expires <= net::Clock::now()) idle_.pop_front();
+    }
+    std::mutex mu_;
+    std::deque<Idle> idle_;
+};
+
+namespace {
 
 struct HttpTarget {
     std::string server, sni, host, root;
@@ -118,14 +151,43 @@ void retry_pause(Deadline dl, std::chrono::milliseconds& backoff) {
     backoff = std::min(backoff * 2, 250ms);
 }
 
+bool reusable_response(const net::HttpResponse& response) {
+    if (response.proto != "HTTP/1.1") return false;
+    for (std::string_view value : response.header_values("Connection")) {
+        for (;;) {
+            const auto comma = value.find(',');
+            if (lower(std::string(trim(value.substr(0, comma)))) == "close") return false;
+            if (comma == std::string_view::npos) break;
+            value.remove_prefix(comma + 1);
+        }
+    }
+    const auto lengths = response.header_values("Content-Length");
+    const auto encodings = response.header_values("Transfer-Encoding");
+    // An EOF-framed or ambiguous body is never eligible for reuse.
+    if (!encodings.empty()) return lengths.empty() && encodings.size() == 1 && encodings[0] == "chunked";
+    if (lengths.size() != 1) return false;
+    const auto& value = lengths[0];
+    std::uint64_t length;
+    const auto end = value.data() + value.size();
+    const auto r = std::from_chars(value.data(), end, length);
+    return r.ec == std::errc{} && r.ptr == end;
+}
+
+struct MaskResponse {
+    std::unique_ptr<net::HttpConnection> conn;
+    bool reusable = false;
+};
+
 class SplitHttpMask final : public net::Stream {
 public:
-    SplitHttpMask(HttpTarget target, std::string mode) : target_(std::move(target)), mode_(std::move(mode)) {}
+    SplitHttpMask(HttpTarget target, std::string mode, std::shared_ptr<HttpMaskClient> client)
+        : target_(std::move(target)), mode_(std::move(mode)), client_(std::move(client)) {}
     ~SplitHttpMask() override { close(); }
 
     void initialize(Deadline dl) {
         auto auth = request("GET", "/session", {}, {}, dl);
-        token_query_ = "token=" + parse_token(auth->read_body_all(dl, 4096));
+        token_query_ = "token=" + parse_token(auth.conn->read_body_all(dl, 4096));
+        release(std::move(auth));
         pull_ = new_pull(dl);
     }
 
@@ -135,12 +197,13 @@ public:
     bool cooperative_reads() const override { return true; }
 
     void close() override {
-        pull_.reset();
+        drop_pull();
         if (!token_query_.empty()) {
             auto token = std::move(token_query_);
             token_query_.clear();
             try {
-                (void)request("POST", "/api/v1/upload", token + "&close=1", {}, net::after_ms(250));
+                const auto dl = net::after_ms(250);
+                drain_control(request("POST", "/api/v1/upload", token + "&close=1", {}, dl), dl);
             } catch (...) {
             }
         }
@@ -163,8 +226,8 @@ public:
             }
             try {
                 // A retry must retain the sequence number and exact bytes.
-                auto response = request("POST", "/api/v1/upload", token_query_ + "&seq=" + std::to_string(++sequence_),
-                                        body, dl);
+                drain_control(request("POST", "/api/v1/upload", token_query_ + "&seq=" + std::to_string(++sequence_),
+                                      body, dl), dl);
             } catch (...) {
                 // The server may have accepted bytes even if we did not see its reply.
                 failed_write_ = true;
@@ -190,56 +253,64 @@ public:
                 return count;
             }
             if (read_eof_ || token_query_.empty()) return 0;
-            if (!pull_) pull_ = new_pull(dl);
-            if (poll) {
-                if (const auto nl = encoded_.find('\n'); nl != std::string::npos) {
-                    decode_line(nl);
-                    encoded_.erase(0, nl + 1);
-                    continue;
-                }
-                if (encoded_.size() > 64 * 1024) fail("sudoku: poll line too long");
+            if (!pull_.conn) pull_ = new_pull(dl);
+            const auto nl = poll ? encoded_.find('\n') : std::string::npos;
+            if (nl != std::string::npos) {
+                decode_line(nl);
+                encoded_.erase(0, nl + 1);
+                continue;
+            }
+            if (poll && encoded_.size() > 64 * 1024) fail("sudoku: poll line too long");
+            try {
                 char tmp[16384];
-                const auto got = pull_->read_body(tmp, sizeof tmp, dl);
+                const auto got = pull_.conn->read_body(poll ? tmp : buf, poll ? sizeof tmp : n, dl);
                 if (got != 0) {
+                    pull_delay_ = 10ms;
+                    if (!poll) return got;
                     encoded_.append(tmp, got);
                     continue;
                 }
+            } catch (const NetError& e) {
+                // Recover a lost HTTP response, not a logical session. There
+                // is no wire resume offset. An interrupted partial Base64
+                // line cannot be joined to data from the replacement response.
+                if (e.kind() != NetError::Kind::Closed) throw;
+                drop_pull();
+                retry_pause(dl, pull_delay_);
+                continue;
+            }
+            if (poll) {
                 if (!encoded_.empty()) {
                     decode_line(encoded_.size());
                     encoded_.clear();
                 }
-            } else {
-                const auto got = pull_->read_body(buf, n, dl);
-                if (got != 0) return got;
             }
             // Each idle pull can expire without closing the logical stream.
-            read_eof_ = pull_->trailer("X-Sudoku-Stream-EOF") == "1";
-            pull_.reset();
-            if (!read_eof_ && decoded_.empty()) {
-                auto delay = 10ms;
-                retry_pause(dl, delay);
-            }
+            read_eof_ = pull_.conn->trailer("X-Sudoku-Stream-EOF") == "1";
+            release(std::move(pull_));
+            if (!read_eof_ && decoded_.empty()) retry_pause(dl, pull_delay_);
         }
     }
 
 private:
-    std::unique_ptr<net::HttpConnection> request(const std::string& method, std::string_view path, const std::string& query,
-                                                 const std::string& body, Deadline dl) const {
+    MaskResponse request(const std::string& method, std::string_view path, const std::string& query,
+                         const std::string& body, Deadline dl) const {
         const auto url = target_.url(path, query);
         net::HeaderList headers{{"Host", target_.host}, {"Cache-Control", "no-cache"}, {"Pragma", "no-cache"},
-                                {"Connection", "close"}, {"X-Sudoku-Tunnel", mode_}};
+                                {"Connection", client_ ? "keep-alive" : "close"}, {"X-Sudoku-Tunnel", mode_}};
         if (method == "POST")
             headers.emplace_back("Content-Type", mode_ == "poll" ? "text/plain" : "application/octet-stream");
         auto backoff = 10ms;
         for (;;) {
             try {
                 const auto attempt = std::min(dl, net::Clock::now() + 20s);
-                auto conn = std::make_unique<net::HttpConnection>(target_.connect(attempt), path == "/stream");
+                auto conn = client_ ? client_->take() : nullptr;
+                if (!conn) conn = std::make_unique<net::HttpConnection>(target_.connect(attempt), client_ || path == "/stream");
                 conn->write_request(method, url, headers, body, attempt);
                 net::HttpResponse response;
                 if (!conn->read_head(response, attempt))
                     throw NetError(NetError::Kind::Closed, "sudoku: no HTTP mask response");
-                if (response.status_code == 200) return conn;
+                if (response.status_code == 200) return {std::move(conn), client_ && reusable_response(response)};
                 if (response.status_code != 408 && response.status_code != 429 && response.status_code < 500)
                     fail("sudoku: HTTP mask " + method + " " + std::string(path) + ": " + response.status);
             } catch (const NetError& e) {
@@ -249,8 +320,28 @@ private:
         }
     }
 
-    std::unique_ptr<net::HttpConnection> new_pull(Deadline dl) const {
+    MaskResponse new_pull(Deadline dl) const {
         return request("GET", "/stream", token_query_, {}, dl);
+    }
+
+    void drop_pull() {
+        pull_.conn.reset();
+        encoded_.clear();
+    }
+
+    void release(MaskResponse response) const {
+        if (response.reusable) client_->put(std::move(response.conn));
+    }
+
+    void drain_control(MaskResponse response, Deadline dl) const {
+        if (!response.reusable) return;
+        try {
+            // The 200 response has already acknowledged this upload. If the
+            // body cannot be drained, discard the socket without retransmit.
+            (void)response.conn->read_body_all(std::min(dl, net::after_ms(250)), 4096);
+            release(std::move(response));
+        } catch (const NetError&) {
+        }
     }
 
     void decode_line(std::size_t size) {
@@ -265,7 +356,9 @@ private:
 
     HttpTarget target_;
     std::string mode_, token_query_, encoded_, decoded_;
-    std::unique_ptr<net::HttpConnection> pull_;
+    std::shared_ptr<HttpMaskClient> client_;
+    MaskResponse pull_;
+    std::chrono::milliseconds pull_delay_{10};
     std::size_t decode_pos_ = 0;
     std::uint64_t sequence_ = 0;
     bool read_eof_ = false, failed_write_ = false;
@@ -273,11 +366,13 @@ private:
 
 }  // namespace
 
+std::shared_ptr<HttpMaskClient> make_http_mask_client() { return std::make_shared<HttpMaskClient>(); }
+
 StreamPtr open_http_mask(const HttpMaskOptions& mask, const std::string& server, std::uint16_t port,
                          const std::string& seed, const Opts& proxy_opts, Deadline dl) {
     auto target = make_target(mask, server, port, proxy_opts);
     if (mask.mode == "ws") return open_ws(target, seed, dl);
-    auto raw = std::make_unique<SplitHttpMask>(std::move(target), mask.mode);
+    auto raw = std::make_unique<SplitHttpMask>(std::move(target), mask.mode, mask.client);
     raw->initialize(dl);
     return raw;
 }

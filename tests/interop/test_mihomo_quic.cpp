@@ -117,16 +117,18 @@ TEST(MihomoHysteria2, VerifiesClientIdentity) {
     expect_rejected(node, "certificate verification failed");
 }
 
-void check_realm(bool https) {
+void check_realm(const std::string& alpn) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     testsupport::StunServer stun;
     const auto realm_port = std::to_string(interop::free_port());
+    const bool https = !alpn.empty();
     const std::string controller = "{name: control, type: hysteria2-realm, listen: 127.0.0.1, port: " +
-        realm_port + ", token: realm-secret" + (https ? ", certificate: {CERT}, private-key: {KEY}" : "") + "}";
+        realm_port + ", token: realm-secret" +
+        (https ? ", certificate: {CERT}, private-key: {KEY}, alpn: [" + alpn + "]" : "") + "}";
     const std::string options = std::string("{enable: true, server-url: '") + (https ? "https" : "http") +
         "://127.0.0.1:" + realm_port +
         "', token: realm-secret, realm-id: local-interop, stun-servers: ['127.0.0.1:" + std::to_string(stun.port()) +
-        "']" + (https ? ", sni: example.com, skip-cert-verify: true" : "") + "}";
+        "']" + (https ? ", sni: example.com, skip-cert-verify: true, alpn: [" + alpn + "]" : "") + "}";
     interop::QuicCase test(QuicMode::Hysteria2);
     test.listener.pop_back();
     test.listener += ", realm-opts: " + options + "}";
@@ -158,8 +160,9 @@ void check_realm(bool https) {
     EXPECT_NE(err.find("mutually exclusive"), std::string::npos);
 }
 
-TEST(MihomoHysteria2, RealmControllerAndPunch) { check_realm(false); }
-TEST(MihomoHysteria2, RealmHttpsControllerAndPunch) { check_realm(true); }
+TEST(MihomoHysteria2, RealmControllerAndPunch) { check_realm(""); }
+TEST(MihomoHysteria2, RealmHttpsControllerAndPunch) { check_realm("http/1.1"); }
+TEST(MihomoHysteria2, RealmHttp2ControllerAndPunch) { check_realm("h2"); }
 
 // sing-mux wraps any outbound: one h2mux session per dial over a Hysteria2
 // stream, with UDP inside the mux instead of QUIC datagrams.

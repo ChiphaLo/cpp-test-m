@@ -1,7 +1,7 @@
 // Mieru, following enfein/mieru v3.38 (pkg/protocol, pkg/cipher,
 // apis/trafficpattern, apis/internal) and mihomo's adapter/outbound/mieru.go.
 //
-// Each proxy connection is a mieru session. TCP sessions may share an underlay:
+// Each proxy connection is a mieru session. Sessions may share an underlay:
 //  * TCP: segments on a TCP connection. The XChaCha20-Poly1305 nonce is
 //    sent once per direction and then incremented for every AEAD call.
 //  * UDP: one datagram per segment, each with its own nonce, carried by a
@@ -35,6 +35,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "net/url.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
 #include "proxy/protocols.hpp"
@@ -332,6 +333,8 @@ bool parse_traffic_pattern(std::string_view b64, TrafficPattern& out, std::strin
     const int s = seed ? *seed : host_seed.value_or(fixed_int_vh(0x7fffffff));
     const std::string sp = std::to_string(s) + ":";
     const bool ua = out.unlock_all;
+    out.tcp_fragment = frag_enable.value_or(ua && fixed_int(2, sp + "tcpFragment.enable") == 1);
+    out.tcp_fragment_sleep_ms = frag_sleep.value_or(ua ? 1 + fixed_int(100, sp + "tcpFragment.maxSleepMs") : 0);
     out.nonce_type = nonce_type ? *nonce_type
                                 : (ua ? fixed_int(3, sp + "nonce.type") : fixed_int(2, sp + "nonce.type") + 1);
     out.nonce_all_udp = nonce_all ? *nonce_all : fixed_int(2, sp + "nonce.applyToAllUDPPacket") == 1;
@@ -864,7 +867,7 @@ public:
             if (ch->reset || ch->eof || failure_) return;
         }
         try {
-            submit(ch, {}, true, net::after_ms(250));
+            submit(ch, {}, true, net::after_ms(cfg_->tp.tcp_fragment ? 2500 : 250));
         } catch (...) {
         }
     }
@@ -924,6 +927,26 @@ private:
         out_bytes_ += out.size();
     }
 
+    void send_session_wire(const Bytes& out, Deadline dl) {
+        if (!cfg_->tp.tcp_fragment) return send_wire(out, dl);
+        // Only session control segments use writeWithPossibleFragment in
+        // mieru v3.38. Size bounds are based on the complete encrypted segment.
+        const int min_size = static_cast<int>(std::sqrt(out.size())) + 1;
+        const int max_size = std::max(min_size, static_cast<int>(out.size() / 2));
+        std::string_view remaining(out);
+        while (!remaining.empty()) {
+            if (net::Clock::now() >= dl) timeout();
+            const auto len = std::min(remaining.size(), static_cast<std::size_t>(
+                min_size + rand_int(max_size - min_size + 1)));
+            inner_->write_all(remaining.data(), len, dl);
+            remaining.remove_prefix(len);
+            if (const auto delay = rand_int(cfg_->tp.tcp_fragment_sleep_ms + 1))
+                std::this_thread::sleep_until(std::min(dl, net::after_ms(delay)));
+        }
+        std::scoped_lock lock(mu_);
+        out_bytes_ += out.size();
+    }
+
     void send_data(TcpChannel& ch, std::string_view bytes, Deadline dl) {
         const char* p = bytes.data();
         std::size_t n = bytes.size();
@@ -932,9 +955,10 @@ private:
             ch.opened = true;
             const bool piggy = !cfg_->tp.low_entropy_mode && n <= kMaxSessionOpenPayload;
             append_session(out, ch, kOpenSessionRequest, piggy ? bytes : std::string_view{});
-            if (piggy) {
-                send_wire(out, dl);
-                return;
+            if (piggy || cfg_->tp.tcp_fragment) {
+                send_session_wire(out, dl);
+                if (piggy) return;
+                out.clear();
             }
         }
         const std::size_t frag = max_fragment(*cfg_, false);
@@ -1077,7 +1101,7 @@ private:
         if (reply != 0) {
             Bytes out;
             append_session(out, *ch, reply, {});
-            send_wire(out, net::after_ms(500));
+            send_session_wire(out, net::after_ms(cfg_->tp.tcp_fragment ? 2500 : 500));
         }
     }
 
@@ -1109,7 +1133,7 @@ private:
                 if (ch.opened) {
                     Bytes out;
                     append_session(out, ch, kCloseSessionRequest, {});
-                    send_wire(out, op->dl);
+                    send_session_wire(out, op->dl);
                 }
             } else {
                 send_data(ch, op->payload, std::min(op->dl, net::Clock::now() + 20s));
@@ -1192,12 +1216,70 @@ private:
 
 // ---------------------------------------------------------- UDP underlay
 
-class PacketSession final : public net::Stream {
+struct ReceivedPacket {
+    Bytes wire, metadata;
+};
+
+// This inbox can outlive a closing session if the carrier was already
+// dispatching a datagram. The wake pipe is owned by the inbox as well.
+class PacketInbox {
 public:
-    PacketSession(ConfigPtr cfg, Deadline dl)
-        : cfg_(std::move(cfg)),
-          block_(*cfg_, derive_key(cfg_->username, cfg_->password, unix_ms_now()), false),
-          sid_(new_session_id()) {
+    PacketInbox() {
+        if (::pipe2(wake_, O_NONBLOCK | O_CLOEXEC) != 0) mfail("pipe failed");
+    }
+    ~PacketInbox() {
+        ::close(wake_[0]);
+        ::close(wake_[1]);
+    }
+    void wake() const {
+        const char c = 0;
+        [[maybe_unused]] const auto sent = ::write(wake_[1], &c, 1);
+    }
+    void drain_wake() const {
+        char tmp[64];
+        while (::read(wake_[0], tmp, sizeof tmp) > 0) {
+        }
+    }
+    int wake_fd() const { return wake_[0]; }
+
+    void push(ReceivedPacket packet) {
+        {
+            std::scoped_lock lock(mu_);
+            // Dropping at the socket boundary is equivalent to a lost
+            // datagram; reliability remains the session's responsibility.
+            if (queue_.size() >= 4096 || bytes_ + packet.wire.size() > (4u << 20)) return;
+            bytes_ += packet.wire.size();
+            queue_.push_back(std::move(packet));
+        }
+        wake();
+    }
+    std::optional<ReceivedPacket> pop() {
+        std::scoped_lock lock(mu_);
+        if (queue_.empty()) return std::nullopt;
+        auto packet = std::move(queue_.front());
+        queue_.pop_front();
+        bytes_ -= packet.wire.size();
+        return packet;
+    }
+    void fail() {
+        broken_ = true;
+        wake();
+    }
+    bool broken() const { return broken_; }
+
+private:
+    std::mutex mu_;
+    std::deque<ReceivedPacket> queue_;
+    std::size_t bytes_ = 0;
+    int wake_[2] = {-1, -1};
+    std::atomic<bool> broken_{false};
+};
+
+class PacketCarrier {
+public:
+    PacketCarrier(ConfigPtr cfg, Deadline dl)
+        : cfg_(std::move(cfg)), key_(derive_key(cfg_->username, cfg_->password, unix_ms_now())),
+          nonce_block_(*cfg_, key_, false), receive_block_(*cfg_, key_, false) {
         const auto ips = net::resolve_system(cfg_->server, net::Network::Tcp, dl);
         if (ips.empty()) mfail("cannot resolve " + cfg_->server);
         const std::uint16_t port = cfg_->pick_port();
@@ -1216,7 +1298,7 @@ public:
         } else {
             mfail("bad server address " + ips.front());
         }
-        remote_ = ips.front() + ":" + std::to_string(port);
+        remote_ = net::join_host_port(ips.front(), port);
         fd_ = ::socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd_ < 0) mfail("cannot open a UDP socket");
         const int bufsz = 4 << 20;
@@ -1226,20 +1308,139 @@ public:
             ::close(fd_);
             mfail("cannot connect the UDP socket to " + remote_);
         }
-        if (::pipe2(wake_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        try {
+            thread_ = std::thread([this] { run(); });
+        } catch (...) {
             ::close(fd_);
-            mfail("pipe failed");
+            throw;
         }
+    }
+    ~PacketCarrier() {
+        stop_ = true;
+        thread_.join();
+        ::close(fd_);
+    }
+
+    bool reusable() const {
+        // Like upstream, never put a new session on aging UDP key material.
+        return !failed_ && net::Clock::now() < created_ + 1min &&
+               in_bytes_ < volume_limit() && out_bytes_ < volume_limit();
+    }
+    bool retired() const { return !reusable(); }
+    std::uint32_t attach(const std::shared_ptr<PacketInbox>& inbox) {
+        std::scoped_lock lock(mu_);
+        if (!reusable()) throw NetError(NetError::Kind::Closed, "mieru: UDP underlay retired");
+        std::uint32_t sid;
+        do {
+            sid = new_session_id();
+        } while (inboxes_.count(sid));
+        inboxes_.emplace(sid, inbox);
+        return sid;
+    }
+    void detach(std::uint32_t sid) {
+        std::scoped_lock lock(mu_);
+        inboxes_.erase(sid);
+    }
+    const Bytes& key() const { return key_; }
+    const std::string& remote() const { return remote_; }
+    Bytes nonce() {
+        // The traffic pattern's first-packet state belongs to the underlay.
+        std::scoped_lock lock(nonce_mu_);
+        return nonce_block_.new_nonce();
+    }
+    int send(const Bytes& packet) {
+        // Datagram sends are atomic. The connected socket is immutable and
+        // stays open as long as any session holds the underlay.
+        if (failed_) return EPIPE;
+        const auto sent = ::send(fd_, packet.data(), packet.size(), 0);
+        if (sent < 0) return errno;
+        out_bytes_ += static_cast<std::uint64_t>(sent);
+        return 0;
+    }
+
+private:
+    std::uint64_t volume_limit() const { return std::uint64_t{512 * 1024 * 1024} << cfg_->multiplex_factor; }
+    void fail() {
+        std::scoped_lock lock(mu_);
+        failed_ = true;
+        for (const auto& [sid, inbox] : inboxes_)
+            if (auto ptr = inbox.lock()) ptr->fail();
+    }
+    void run() noexcept {
+        try {
+            Bytes buf(65536, '\0');
+            while (!stop_) {
+                pollfd fd{fd_, POLLIN, 0};
+                const auto ready = ::poll(&fd, 1, 50);
+                if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+                if (ready < 0) {
+                    fail();
+                    return;
+                }
+                for (int i = 0; i < 256 && !stop_; ++i) {
+                    const auto n = ::recv(fd_, buf.data(), buf.size(), 0);
+                    if (n < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) break;
+                        fail();
+                        return;
+                    }
+                    in_bytes_ += static_cast<std::uint64_t>(n);
+                    if (static_cast<std::size_t>(n) < kNonceSize + kMetaLen + kTagSize) continue;
+                    Bytes meta;
+                    if (!receive_block_.open_with(std::string_view(buf).substr(0, kNonceSize),
+                            std::string_view(buf).substr(kNonceSize, kMetaLen + kTagSize), meta) ||
+                        meta.size() != kMetaLen) continue;
+                    std::shared_ptr<PacketInbox> inbox;
+                    {
+                        std::scoped_lock lock(mu_);
+                        const auto it = inboxes_.find(be32(meta.data() + 6));
+                        if (it != inboxes_.end()) inbox = it->second.lock();
+                    }
+                    if (inbox) inbox->push({buf.substr(0, static_cast<std::size_t>(n)), std::move(meta)});
+                }
+            }
+        } catch (...) {
+            fail();
+        }
+    }
+
+    ConfigPtr cfg_;
+    const Bytes key_;
+    Block nonce_block_, receive_block_;
+    std::string remote_;
+    int fd_ = -1;
+    std::mutex mu_, nonce_mu_;
+    std::unordered_map<std::uint32_t, std::weak_ptr<PacketInbox>> inboxes_;
+    const Deadline created_ = net::Clock::now();
+    std::atomic<std::uint64_t> in_bytes_{0}, out_bytes_{0};
+    std::atomic<bool> stop_{false}, failed_{false};
+    std::thread thread_;
+};
+
+class PacketSession final : public net::Stream {
+public:
+    PacketSession(ConfigPtr cfg, std::shared_ptr<PacketCarrier> carrier)
+        : cfg_(std::move(cfg)), carrier_(std::move(carrier)), inbox_(std::make_shared<PacketInbox>()),
+          block_(*cfg_, carrier_->key(), false), sid_(carrier_->attach(inbox_)) {
         jitter_us_ = rand_int(1000) * 1000;
-        thread_ = std::thread([this] { loop(); });
+        try {
+            thread_ = std::thread([this] {
+                try {
+                    loop();
+                } catch (const std::exception& e) {
+                    std::scoped_lock lock(mu_);
+                    set_failed(e.what());
+                }
+            });
+        } catch (...) {
+            carrier_->detach(sid_);
+            throw;
+        }
     }
 
     ~PacketSession() override {
         close();
         if (thread_.joinable()) thread_.join();
-        if (fd_ >= 0) ::close(fd_);
-        ::close(wake_[0]);
-        ::close(wake_[1]);
     }
 
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
@@ -1252,7 +1453,7 @@ public:
             s.proto = kOpenSessionRequest;
             s.seq = next_send_++;
             if (!cfg_->tp.low_entropy_mode && n <= kMaxSessionOpenPayload) {
-                s.payload.assign(p, n);
+                if (n) s.payload.assign(p, n);
                 n = 0;
             }
             send_queue_.push_back(std::move(s));
@@ -1324,9 +1525,10 @@ public:
         }
         stop_ = true;
         wake();
+        carrier_->detach(sid_);
     }
 
-    std::string remote_address() const override { return remote_; }
+    std::string remote_address() const override { return carrier_->remote(); }
 
 private:
     struct Seg {
@@ -1347,10 +1549,7 @@ private:
         return remote_closed_ ||
                (close_seq_ && (next_recv_ >= *close_seq_ || now_us() - close_seen_ > 3'000'000));
     }
-    void wake() {
-        const char c = 0;
-        [[maybe_unused]] auto r = ::write(wake_[1], &c, 1);
-    }
+    void wake() { inbox_->wake(); }
     int receive_window() const {
         const std::size_t frag = std::max<std::size_t>(1, max_fragment(*cfg_, true));
         const long used = static_cast<long>(recv_buf_.size()) + static_cast<long>((rbuf_.size() - rpos_ + frag - 1) / frag);
@@ -1367,7 +1566,7 @@ private:
 
     // Encrypts and sends one segment. Must hold mu_.
     void send_seg(const Seg& s) {
-        const Bytes nonce = block_.new_nonce();
+        const Bytes nonce = carrier_->nonce();
         Bytes pkt = nonce;
         if (is_session_proto(s.proto)) {
             const Bytes pad = session_padding(*cfg_, true, s.payload.size());
@@ -1399,9 +1598,9 @@ private:
             }
             pkt += p2;
         }
-        if (::send(fd_, pkt.data(), pkt.size(), 0) < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-            errno != ENOBUFS && errno != ECONNREFUSED)
-            set_failed(std::string("send failed: ") + std::strerror(errno));
+        const auto error = carrier_->send(pkt);
+        if (error && error != EAGAIN && error != EWOULDBLOCK && error != ENOBUFS && error != ECONNREFUSED)
+            set_failed(std::string("send failed: ") + std::strerror(error));
         last_tx_ = now_us();
     }
 
@@ -1477,13 +1676,10 @@ private:
     }
 
     // Handles one datagram. Must hold mu_.
-    void on_packet(const Bytes& pkt) {
-        if (pkt.size() < kNonceSize + kMetaLen + kTagSize) return;
+    void on_packet(const ReceivedPacket& data) {
+        const auto& pkt = data.wire;
+        const auto& meta = data.metadata;
         const std::string_view nonce(pkt.data(), kNonceSize);
-        Bytes meta;
-        if (!block_.open_with(nonce, std::string_view(pkt).substr(kNonceSize, kMetaLen + kTagSize), meta) ||
-            meta.size() != kMetaLen)
-            return;
         const auto proto = static_cast<std::uint8_t>(meta[0]);
         if (be32(meta.data() + 6) != sid_) return;
         std::string_view rest = std::string_view(pkt).substr(kNonceSize + kMetaLen + kTagSize);
@@ -1619,7 +1815,6 @@ private:
     }
 
     void loop() {
-        Bytes buf(65536, '\0');
         while (!stop_) {
             int timeout_ms;
             {
@@ -1627,24 +1822,22 @@ private:
                 const auto d = next_wakeup_us() - now_us();
                 timeout_ms = d <= 0 ? 0 : static_cast<int>((d + 999) / 1000);
             }
-            pollfd fds[2] = {{fd_, POLLIN, 0}, {wake_[0], POLLIN, 0}};
-            ::poll(fds, 2, timeout_ms);
+            pollfd descriptor{inbox_->wake_fd(), POLLIN, 0};
+            ::poll(&descriptor, 1, timeout_ms);
             if (stop_) break;
-            if (fds[1].revents & POLLIN) {
-                char tmp[64];
-                while (::read(wake_[0], tmp, sizeof tmp) > 0) {
-                }
-            }
+            if (descriptor.revents & POLLIN) inbox_->drain_wake();
             std::lock_guard lk(mu_);
-            for (int i = 0; i < 256; ++i) {
-                const auto n = ::recv(fd_, buf.data(), buf.size(), 0);
-                if (n < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) break;
-                    set_failed(std::string("recv failed: ") + std::strerror(errno));
-                    break;
-                }
-                on_packet(buf.substr(0, static_cast<std::size_t>(n)));
+            if (inbox_->broken()) {
+                set_failed("UDP underlay failed");
+                break;
             }
+            int i = 0;
+            for (; i < 256; ++i) {
+                auto packet = inbox_->pop();
+                if (!packet) break;
+                on_packet(*packet);
+            }
+            if (i == 256) wake();  // the bounded burst may have left inbox work
             if (failed_ || remote_closed_) {
                 cv_.notify_all();
                 if (failed_) break;
@@ -1657,11 +1850,10 @@ private:
     }
 
     ConfigPtr cfg_;
+    std::shared_ptr<PacketCarrier> carrier_;
+    std::shared_ptr<PacketInbox> inbox_;
     Block block_;
     std::uint32_t sid_;
-    int fd_ = -1;
-    int wake_[2] = {-1, -1};
-    std::string remote_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
 
@@ -1807,34 +1999,15 @@ public:
     std::string type_name() const override { return "Mieru"; }
     bool supports_udp() const override { return cfg->opts.boolean("udp"); }
 
-    StreamPtr open_session(Deadline dl) {
-        if (cfg->udp) return std::make_unique<PacketSession>(cfg, dl);
-        const auto open_carrier = [&] {
-            return std::make_shared<TcpCarrier>(dial_server(cfg->server, cfg->pick_port(), dl, cfg->opts), cfg);
-        };
-        const int factor = cfg->multiplex_factor;
-        if (factor == 0) return std::make_unique<TcpSession>(open_carrier());
-        std::unique_lock lock(pool_mu_, std::defer_lock);
-        if (!lock.try_lock_until(dl)) throw NetError(NetError::Kind::Timeout, "mieru: TCP underlay pool deadline");
-        std::erase_if(tcp_pool_, [](const auto& c) { return c->retired(); });
-        std::vector<std::shared_ptr<TcpCarrier>> active;
-        for (const auto& c : tcp_pool_)
-            if (c->reusable()) active.push_back(c);
-        // One slot opens a new underlay; each reusable underlay has factor slots.
-        const auto existing = active.size() * static_cast<std::size_t>(factor);
-        auto slot = static_cast<std::size_t>(crypto::random_u64() % (existing + 1));
-        if (slot < existing) {
-            const auto& c = active[slot / factor];
-            try {
-                return std::make_unique<TcpSession>(c);
-            } catch (const NetError&) {
-                if (net::Clock::now() >= dl) throw;
-            }
+    StreamPtr open_session(Deadline dl, bool exclusive = false) {
+        if (cfg->udp) {
+            return pooled(udp_pool_, exclusive,
+                          [&] { return std::make_shared<PacketCarrier>(cfg, dl); },
+                          [&](const auto& c) { return std::make_unique<PacketSession>(cfg, c); }, dl);
         }
-        auto c = open_carrier();
-        auto session = std::make_unique<TcpSession>(c);
-        tcp_pool_.push_back(std::move(c));
-        return session;
+        return pooled(tcp_pool_, exclusive,
+                      [&] { return std::make_shared<TcpCarrier>(dial_server(cfg->server, cfg->pick_port(), dl, cfg->opts), cfg); },
+                      [](const auto& c) { return std::make_unique<TcpSession>(c); }, dl);
     }
 
     StreamPtr dial(const std::string& host, std::uint16_t port, Deadline dl) override {
@@ -1848,7 +2021,10 @@ public:
     }
 
     PacketConnPtr listen_packet(Deadline dl) override {
-        auto s = open_session(dl);
+        // mihomo's Mieru listener keys UDP NAT by the carrier peer endpoint,
+        // not the Mieru session ID. Two associations on the same endpoint
+        // would race to receive each other's replies, even over TCP carriers.
+        auto s = open_session(dl, true);
         std::string req("\x05\x03\x00", 3);
         req += socks_addr("0.0.0.0", 0);
         s->write_all(req, dl);
@@ -1859,8 +2035,38 @@ public:
     ConfigPtr cfg;
 
 private:
+    template <class Carrier, class NewCarrier, class NewSession>
+    StreamPtr pooled(std::vector<std::shared_ptr<Carrier>>& pool, bool exclusive, NewCarrier open_carrier,
+                     NewSession open, Deadline dl) {
+        const int factor = cfg->multiplex_factor;
+        if (exclusive || factor == 0) return open(open_carrier());
+        std::unique_lock lock(pool_mu_, std::defer_lock);
+        if (!lock.try_lock_until(dl)) throw NetError(NetError::Kind::Timeout, "mieru: underlay pool deadline");
+        std::erase_if(pool, [](const auto& c) { return c->retired(); });
+        std::vector<std::shared_ptr<Carrier>> active;
+        for (const auto& c : pool)
+            if (c->reusable()) active.push_back(c);
+        // One slot opens a new underlay; each reusable underlay has factor slots.
+        const auto existing = active.size() * static_cast<std::size_t>(factor);
+        const auto slot = static_cast<std::size_t>(crypto::random_u64() % (existing + 1));
+        lock.unlock();
+        if (slot < existing) {
+            try {
+                return open(active[slot / factor]);
+            } catch (const NetError&) {
+                if (net::Clock::now() >= dl) throw;
+            }
+        }
+        // A slow network dial must not block reuse by other callers.
+        auto c = open_carrier();
+        auto session = open(c);
+        if (lock.try_lock_until(dl)) pool.push_back(std::move(c));
+        return session;
+    }
+
     std::timed_mutex pool_mu_;
     std::vector<std::shared_ptr<TcpCarrier>> tcp_pool_;
+    std::vector<std::shared_ptr<PacketCarrier>> udp_pool_;
 };
 
 }  // namespace

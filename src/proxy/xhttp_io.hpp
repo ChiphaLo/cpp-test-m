@@ -8,6 +8,8 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <thread>
+#include <utility>
 
 #include "net/stream.hpp"
 
@@ -66,6 +68,40 @@ private:
     std::condition_variable cv_;
     std::deque<const int*> waiting_;
     bool busy_ = false;
+};
+
+// Periodic maintenance for a synchronous HTTP carrier. Cancellation wakes
+// the timer immediately; callbacks must use bounded I/O under the gate.
+class ConnectionTimer {
+public:
+    static std::chrono::milliseconds sample_interval(std::chrono::milliseconds keep_alive) {
+        return std::min(keep_alive / 4, std::chrono::milliseconds(1000));
+    }
+
+    template <class Tick>
+    void start(net::Deadline next, Tick tick) {
+        worker_ = std::jthread([next, tick = std::move(tick)](std::stop_token stop) mutable {
+            std::mutex mu;
+            std::condition_variable_any cv;
+            std::unique_lock lk(mu);
+            while (!stop.stop_requested()) {
+                cv.wait_until(lk, stop, next, [] { return false; });
+                if (stop.stop_requested()) break;
+                const auto again = tick();
+                if (!again) break;
+                next = *again;
+            }
+        });
+    }
+
+    void stop() {
+        if (!worker_.joinable()) return;
+        worker_.request_stop();
+        worker_.join();
+    }
+
+private:
+    std::jthread worker_;
 };
 
 }  // namespace ms::proxy::xhttp

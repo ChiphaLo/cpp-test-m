@@ -234,19 +234,47 @@ std::atomic<std::uint32_t> g_conv{static_cast<std::uint32_t>(crypto::random_u64(
 
 enum State { Active, ReadyToClose, PeerClosed, Terminating, PeerTerminating, Terminated };
 
+class UdpIo final : public DatagramIo {
+public:
+    UdpIo(int fd, std::string remote) : fd_(fd), remote_(std::move(remote)) {}
+    ~UdpIo() override { ::close(fd_); }
+    bool send(std::string_view data) override { return ::send(fd_, data.data(), data.size(), 0) >= 0; }
+    std::size_t receive(void* buf, std::size_t n, Deadline dl) override {
+        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(dl - net::Clock::now()).count();
+        if (wait <= 0) return 0;
+        pollfd p{fd_, POLLIN, 0};
+        if (::poll(&p, 1, static_cast<int>(std::min<std::int64_t>(wait, 200))) <= 0) return 0;
+        const auto nread = ::recv(fd_, buf, n, MSG_DONTWAIT);
+        return nread > 0 ? static_cast<std::size_t>(nread) : 0;
+    }
+    void stop() noexcept override {}  // reader already has a bounded poll deadline
+    std::string remote_address() const override { return remote_; }
+
+private:
+    int fd_;
+    std::string remote_;
+};
+
 // ---------------------------------------------------------------- conn
 class Conn final : public net::Stream {
 public:
-    Conn(int fd, std::string remote, const Config& cfg)
-        : fd_(fd), remote_(std::move(remote)), cfg_(cfg), header_(cfg.header), security_(cfg.seed),
+    Conn(std::unique_ptr<DatagramIo> io, const Config& cfg)
+        : io_(std::move(io)), cfg_(cfg), header_(cfg.header), security_(cfg.seed),
           conv_(static_cast<std::uint16_t>(++g_conv)), created_(std::chrono::steady_clock::now()) {
         const int overhead = security_.overhead() + header_.size();
         mss_ = static_cast<int>(cfg_.mtu) - overhead - kDataOverhead;
         if (mss_ < 576) mss_ = 576;
         min_rtt_ = cfg_.tti;
         control_window_ = cfg_.sending_in_flight();
-        reader_ = std::thread([this] { read_loop(); });
-        flusher_ = std::thread([this] { flush_loop(); });
+        try {
+            reader_ = std::thread([this] { read_loop(); });
+            flusher_ = std::thread([this] { flush_loop(); });
+        } catch (...) {
+            stop_ = true;
+            io_->stop();
+            if (reader_.joinable()) reader_.join();
+            throw;
+        }
     }
     ~Conn() override {
         // Tell the peer at once instead of running mihomo's slow close.
@@ -257,11 +285,11 @@ public:
         }
         if (!terminate.empty()) write_raw(terminate);
         stop_ = true;
+        io_->stop();
         wake_.notify_all();
         cv_.notify_all();
         if (flusher_.joinable()) flusher_.join();
         if (reader_.joinable()) reader_.join();
-        ::close(fd_);
     }
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
@@ -331,7 +359,7 @@ public:
         cv_.notify_all();
     }
 
-    std::string remote_address() const override { return remote_; }
+    std::string remote_address() const override { return io_->remote_address(); }
     void interrupt() override {
         std::lock_guard<std::mutex> l(mu_);
         interrupted_ = true;
@@ -361,7 +389,7 @@ private:
     void write_raw(const Bytes& segment) {
         const Bytes pkt = pack(segment);
         for (int i = 0; i < 5 && !stop_; ++i) {
-            if (::send(fd_, pkt.data(), pkt.size(), 0) >= 0) return;
+            if (io_->send(pkt)) return;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -369,11 +397,9 @@ private:
     void read_loop() {
         std::string buf(64 * 1024, '\0');
         while (!stop_) {
-            pollfd p{fd_, POLLIN, 0};
-            if (::poll(&p, 1, 200) <= 0) continue;
-            const ssize_t got = ::recv(fd_, buf.data(), buf.size(), MSG_DONTWAIT);
-            if (got <= 0) continue;
-            std::string_view b(buf.data(), static_cast<std::size_t>(got));
+            const auto got = io_->receive(buf.data(), buf.size(), net::after_ms(200));
+            if (got == 0) continue;
+            std::string_view b(buf.data(), got);
             const int hs = header_.size();
             if (static_cast<int>(b.size()) <= hs) continue;
             b.remove_prefix(static_cast<std::size_t>(hs));
@@ -662,8 +688,7 @@ private:
         std::uint32_t number, timestamp, next_flush;
     };
 
-    int fd_;
-    std::string remote_;
+    std::unique_ptr<DatagramIo> io_;
     Config cfg_;
     Header header_;
     Security security_;
@@ -699,8 +724,11 @@ private:
 }  // namespace
 
 Config parse(const Opts& o) {
+    return parse_kcp(o.sub("mkcp-opts"));
+}
+
+Config parse_kcp(const Opts& k) {
     Config c;
-    const Opts k = o.sub("mkcp-opts");
     auto u32 = [&](const char* key, std::uint32_t def) {
         const auto v = k.integer(key, 0);
         return v > 0 ? static_cast<std::uint32_t>(v) : def;
@@ -726,6 +754,11 @@ std::uint32_t Config::receiving_in_flight() const {
     return s < 8 ? 8 : s;
 }
 std::uint32_t Config::sending_buffer() const { return write_buffer / mtu; }
+
+StreamPtr dial(std::unique_ptr<DatagramIo> io, const Config& cfg) {
+    if (cfg.tti == 0 || cfg.tti > 1000 || cfg.mtu == 0) fail("mkcp: invalid mtu or tti");
+    return std::make_unique<Conn>(std::move(io), cfg);
+}
 
 StreamPtr dial(const std::string& host, std::uint16_t port, const Config& cfg, Deadline dl, const Opts& o) {
     if (cfg.tti == 0 || cfg.tti > 1000 || cfg.mtu == 0) fail("mkcp: invalid mtu or tti");
@@ -761,7 +794,7 @@ StreamPtr dial(const std::string& host, std::uint16_t port, const Config& cfg, D
         }
         const std::string remote = ss.ss_family == AF_INET6 ? "[" + ip + "]:" + std::to_string(port)
                                                              : ip + ":" + std::to_string(port);
-        return std::make_unique<Conn>(fd, remote, cfg);
+        return dial(std::make_unique<UdpIo>(fd, remote), cfg);
     }
     throw NetError(NetError::Kind::Refused, "mkcp: cannot reach " + host);
 }

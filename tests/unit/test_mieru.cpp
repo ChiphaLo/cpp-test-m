@@ -84,6 +84,21 @@ TEST(Mieru, TrafficPatternRejectsBadInput) {
     EXPECT_FALSE(mr::parse_traffic_pattern("MgIQEQ==", tp, err));  // maskRotation 17
 }
 
+TEST(Mieru, TrafficPatternTcpFragmentation) {
+    mr::TrafficPattern tp;
+    std::string err;
+    ASSERT_TRUE(mr::parse_traffic_pattern("CCo=", tp, err));
+    EXPECT_FALSE(tp.tcp_fragment);
+    EXPECT_EQ(tp.tcp_fragment_sleep_ms, 0);
+    ASSERT_TRUE(mr::parse_traffic_pattern("CAcQAQ==", tp, err));
+    EXPECT_TRUE(tp.tcp_fragment);
+    EXPECT_EQ(tp.tcp_fragment_sleep_ms, 92);
+    ASSERT_TRUE(mr::parse_traffic_pattern("GgQIARAL", tp, err));
+    EXPECT_TRUE(tp.tcp_fragment);
+    EXPECT_EQ(tp.tcp_fragment_sleep_ms, 11);
+    EXPECT_FALSE(mr::parse_traffic_pattern("GgIQZQ==", tp, err));  // maxSleepMs 101
+}
+
 TEST(Mieru, LowEntropyMatchesMieru) {
     const std::string src = "The quick brown fox jumps over the lazy dog!";
     struct Case {

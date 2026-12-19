@@ -23,7 +23,11 @@ struct TlsOptions {
     // record stay unread in the inner stream (needed by XTLS Vision).
     bool record_at_a_time = false;
     std::string verify_name;  // optional certificate name independent of SNI
+    std::string ech_config_list;  // wire ECHConfigList; nonempty requires accepted ECH
 };
+
+// Whether this build's OpenSSL can negotiate native encrypted ClientHello.
+bool tls_ech_available();
 
 // Extra access to an established TLS stream created by tls_client.
 class TlsConn : public Stream {
