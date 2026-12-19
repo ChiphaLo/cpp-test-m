@@ -58,7 +58,7 @@ struct TlsSecurity {
 // Reads shadow-tls-opts, restls-opts and jls-opts into tls.security (left
 // empty when none is set). `with_reality` adds reality-opts to mihomo's
 // mutual-exclusion check. Returns mihomo's error text, or empty.
-std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality);
+std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality, std::string* mode_name = nullptr);
 // Runs tls.security's handshake with the dial-time SNI and ALPN.
 StreamPtr tls_security_handshake(StreamPtr s, const TlsConfig& tls, Deadline dl);
 

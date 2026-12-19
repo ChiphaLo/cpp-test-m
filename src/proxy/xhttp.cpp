@@ -1489,7 +1489,11 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
         TlsConfig dtls = parse_tls(mo, dserver);
         if (!dtls.enabled && dtls.reality.enabled) fail("xhttp download-settings: REALITY requires TLS");
         // download-settings may override the TLS modes of the main config.
-        if (auto e = parse_tls_security(mo, dtls, true); !e.empty()) fail(e);
+        std::string dmode;
+        if (auto e = parse_tls_security(mo, dtls, true, &dmode); !e.empty())
+            fail(e.rfind("security modes", 0) == 0 ? "xhttp download-settings " + e : e);
+        if (!dmode.empty() && dmode != "REALITY" && !dtls.enabled)
+            fail("xhttp download-settings: " + dmode + " requires TLS");
         Config dc = p.upload;
         if (d.has("path")) dc.path = d.str("path");
         if (d.has("headers")) {

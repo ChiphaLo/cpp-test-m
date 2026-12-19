@@ -63,6 +63,7 @@
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 | mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
+| mihomo `transport/mkcp` | `src/proxy/mkcp.{hpp,cpp}`、`transport.cpp` | VMess 的 mKCP 传输：段格式、简单认证 / AES-GCM、五种伪装头、发送 / 接收窗口、ACK 与快速重传、RTT/RTO、拥塞控制、关闭状态机 |
 | mihomo `transport/kcptun`、metacubex/kcp-go、metacubex/smux、golang/snappy | `src/proxy/kcptun.cpp`、`twofish_tables.inc`、`mux.cpp` | KCP 流模式 ARQ 与四种模式预设、kcp-go 的 FEC 包头与 Reed-Solomon 编解码、14 种整包加密（CFB 固定 IV + CRC32、AES-GCM、Salsa20、XOR 表）、snappy 分帧、smux v1/v2 与保活；不做多会话复用 |
 | mihomo `transport/vmess/tls.go`（`StreamTLSConn` 的 ShadowTLS / Restls / JLS 分支） | `src/proxy/plugins.cpp`（`parse_tls_security`、`tls_security_handshake`）、`tls.{hpp,cpp}` | Trojan、VMess、VLESS、AnyTLS 的 `shadow-tls-opts` / `restls-opts` / `jls-opts`：随 `TlsConfig` 进入所有走 TLS 的传输，拨号时取当时的 SNI 与 ALPN；安全模式互斥检查与 mihomo 文字一致 |
 | mihomo `transport/restls`、metacubex/restls-client-go v0.1.9 | `src/proxy/restls.cpp`、`minitls.{hpp,cpp}`、`plugins.cpp` | TLS 1.3（经 minitls 的会话 ID、首条加密记录掩码与 Finished 记录钩子）与自带 TLS 1.2 ECDHE 客户端的握手认证、Restls 记录的 MAC / 长度掩码 / 命令、脚本解析与回复机制、TLS 1.2 GCM 计数器、证书指纹与 name-cert-verify；Shadowsocks / Snell 插件与 AnyTLS `restls-opts` |

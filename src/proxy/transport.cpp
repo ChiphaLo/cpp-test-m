@@ -11,6 +11,7 @@
 #include "net/url.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
+#include "proxy/mkcp.hpp"
 #include "proxy/xhttp.hpp"
 
 namespace ms::proxy {
@@ -736,6 +737,11 @@ StreamPtr apply_network(StreamPtr s, const Opts& o, const std::string& network, 
 StreamPtr open_transport(const Opts& o, const std::string& server, std::uint16_t port, TlsConfig tls,
                          const std::string& network, Deadline dl, bool ws_host_is_sni) {
     if (network == "xhttp") return xhttp::dial(xhttp::parse_plan(o, server, port, tls), dl);
+    if (network == "mkcp" || network == "kcp") {
+        // VMess over mKCP: UDP underneath, then TLS like plain TCP.
+        StreamPtr s = mkcp::dial(server, port, mkcp::parse(o), dl, o);
+        return tls.enabled ? tls_handshake(std::move(s), tls, dl) : std::move(s);
+    }
     StreamPtr s = dial_server(server, port, dl, o);
     if (network == "ws" && tls.enabled && !ws_host_is_sni) {
         // ws: the SNI defaults to the Host header (mihomo vmess.go)

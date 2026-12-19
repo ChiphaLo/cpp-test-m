@@ -201,10 +201,14 @@ public:
         if (uuid.empty()) fail("missing uuid");
         id_ = user_id(uuid);
         network_ = lower(o.str("network"));
-        if (!known_network(network_)) fail("unsupported network: " + network_);
+        const bool mkcp = !vless && (network_ == "mkcp" || network_ == "kcp");  // VMess only
+        if (!mkcp && !known_network(network_)) fail("unsupported network: " + network_);
         if (!o.sub("tlsmirror-opts").str("primary-key").empty()) fail("unsupported TLS mode: TLSMirror");
         tls_ = parse_tls(o, o.str("server"));
-        if (auto e = parse_tls_security(o, tls_, true); !e.empty()) fail(e);
+        std::string mode;
+        if (auto e = parse_tls_security(o, tls_, true, &mode); !e.empty()) fail(e);
+        if (!mode.empty() && mode != "REALITY" && !tls_.enabled) fail(mode + " requires TLS");
+        if (mkcp && tls_.security) fail(mode + " only supports TCP transports");
         if (network_ == "xhttp")
             xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_);
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");

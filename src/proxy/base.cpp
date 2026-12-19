@@ -258,7 +258,6 @@ int http_status(const std::string& head) {
     }
 }
 
-namespace {
 net::DialOptions dial_options(const Opts& o) {
     net::DialOptions d = net::default_dial_options();
     const std::string v = lower(o.str("ip-version"));
@@ -267,7 +266,6 @@ net::DialOptions dial_options(const Opts& o) {
     if (!o.str("interface-name").empty()) d.interface_name = o.str("interface-name");
     return d;
 }
-}  // namespace
 
 StreamPtr dial_server(const std::string& host, std::uint16_t port, Deadline dl, const Opts& o) {
     net::DialOptions d = dial_options(o);

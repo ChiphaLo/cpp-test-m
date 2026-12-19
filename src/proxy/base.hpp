@@ -112,6 +112,8 @@ struct UdpTarget {
     net::Endpoint server;
 };
 UdpTarget open_udp_to(const std::string& host, std::uint16_t port, Deadline dl, const Opts& o = {});
+// The dialer settings of a proxy map (ip-version, interface-name).
+net::DialOptions dial_options(const Opts& o);
 
 std::string lower(std::string s);
 std::uint16_t be16(const char* p);

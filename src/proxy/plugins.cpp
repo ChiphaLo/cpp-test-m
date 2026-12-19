@@ -558,7 +558,7 @@ KcptunOptions parse_kcptun(const Opts& po) {
     return o;
 }
 
-std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality) {
+std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality, std::string* mode_name) {
     auto sec = std::make_shared<TlsSecurity>();
     const std::string cf = o.str("client-fingerprint");
     std::vector<std::string> modes;
@@ -599,6 +599,7 @@ std::string parse_tls_security(const Opts& o, TlsConfig& tls, bool with_reality)
         for (std::size_t i = 0; i < modes.size(); ++i) err += (i ? ", " : "") + modes[i];
         return err;
     }
+    if (mode_name) *mode_name = modes.empty() ? std::string() : modes.front();
     if (!sec->mode.empty()) tls.security = std::move(sec);
     return {};
 }
