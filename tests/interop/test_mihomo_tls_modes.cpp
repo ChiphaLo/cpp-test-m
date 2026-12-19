@@ -81,7 +81,12 @@ TEST(MihomoTlsModes, Vless) {
 }
 
 TEST(MihomoTlsModes, OtherNetworks) {
-    run(kRestls, kVmessIn + ", ws-path: /echo", kVmessOut + ", network: ws, ws-opts: {path: /echo}");
+    // Not Restls over ws: mihomo's server reads the next Restls record in
+    // net/http's background read, which the WebSocket hijack aborts with a
+    // past deadline, so the record the client sends right after the
+    // upgrade (its reply to the server's first record) can be lost and
+    // the server closes the WebSocket. Restls runs over gRPC below.
+    run(kJls, kVmessIn + ", ws-path: /echo", kVmessOut + ", network: ws, ws-opts: {path: /echo}");
     run(kShadowTls, kTrojanIn + ", ws-path: /echo", kTrojanOut + ", network: ws, ws-opts: {path: /echo}");
     run(kJls, kVlessIn + ", grpc-service-name: echo",
         kVlessOut + ", network: grpc, grpc-opts: {grpc-service-name: echo}");
