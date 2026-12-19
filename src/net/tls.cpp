@@ -4,6 +4,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <arpa/inet.h>
 
 #include <cctype>
 #include <mutex>
@@ -76,10 +77,15 @@ namespace {
 class TlsStream final : public TlsConn {
 public:
     TlsStream(StreamPtr inner, const TlsOptions& opt) : inner_(std::move(inner)) {
-        ssl_ = SSL_new(client_tls_context(opt.embedded_roots_only));
-        rbio_ = BIO_new(BIO_s_mem());
-        wbio_ = BIO_new(BIO_s_mem());
-        SSL_set_bio(ssl_, rbio_, wbio_);
+        auto ssl = std::unique_ptr<SSL, decltype(&SSL_free)>(
+            SSL_new(client_tls_context(opt.embedded_roots_only)), SSL_free);
+        auto rbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
+        auto wbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
+        if (!ssl || !rbio || !wbio) throw NetError(NetError::Kind::Protocol, "tls: cannot allocate client");
+        ssl_ = ssl.get();
+        rbio_ = rbio.get();
+        wbio_ = wbio.get();
+        SSL_set_bio(ssl_, rbio.release(), wbio.release());
         SSL_set_connect_state(ssl_);
         if (opt.tls13_only) SSL_set_min_proto_version(ssl_, TLS1_3_VERSION);
         if (opt.tls12_max) SSL_set_max_proto_version(ssl_, TLS1_2_VERSION);
@@ -89,12 +95,19 @@ public:
         if (!opt.sni.empty()) {
             SSL_set_tlsext_host_name(ssl_, opt.sni.c_str());
         }
-        if (opt.verify) {
+        if (opt.verify || !opt.verify_name.empty()) {
             SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
-            if (!opt.sni.empty()) {
+            const auto& name = opt.verify_name.empty() ? opt.sni : opt.verify_name;
+            if (!name.empty()) {
                 X509_VERIFY_PARAM* p = SSL_get0_param(ssl_);
                 X509_VERIFY_PARAM_set_hostflags(p, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-                X509_VERIFY_PARAM_set1_host(p, opt.sni.c_str(), 0);
+                in6_addr ip{};
+                const bool literal = inet_pton(AF_INET, name.c_str(), &ip) == 1 ||
+                                     inet_pton(AF_INET6, name.c_str(), &ip) == 1;
+                if (name.find('\0') != std::string::npos ||
+                    (literal ? X509_VERIFY_PARAM_set1_ip_asc(p, name.c_str())
+                             : X509_VERIFY_PARAM_set1_host(p, name.c_str(), name.size())) != 1)
+                    throw NetError(NetError::Kind::Protocol, "tls: cannot configure certificate name verification");
             }
         } else {
             SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
@@ -111,6 +124,7 @@ public:
             SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()),
                                 static_cast<unsigned>(wire.size()));
         }
+        ssl.release();
     }
 
     ~TlsStream() override {

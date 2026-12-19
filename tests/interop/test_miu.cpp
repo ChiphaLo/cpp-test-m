@@ -84,6 +84,25 @@ public:
         for (std::size_t pos = 0; (pos = log.find(" ACCEPT", pos)) != std::string::npos; ++pos) ++count;
         return count;
     }
+    bool wait_accepts(std::size_t count) const {
+        for (int i = 0; i < 100; ++i) {
+            if (accepts() >= count) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return false;
+    }
+    std::vector<std::string> access_lanes() const {
+        std::vector<std::string> lanes;
+        std::istringstream log(log_text());
+        for (std::string line; std::getline(log, line);) {
+            const auto pos = line.find(" ACCESS ");
+            if (pos == std::string::npos) continue;
+            std::istringstream fields(line.substr(pos + 8));
+            std::string user, network, target, peer;
+            if (fields >> user >> network >> target >> peer) lanes.push_back(peer);
+        }
+        return lanes;
+    }
     std::string client(const std::string& extra = "", const std::string& psk = kPsk) const {
         return "{name: m, type: miu, server: 127.0.0.1, port: " + port_ + ", psk: '" + psk +
                "', sni: example.com, skip-cert-verify: true, udp: true" + (extra.empty() ? "" : ", " + extra) + "}";
@@ -234,7 +253,9 @@ TEST(MiuInterop, AbortSendsReset) {
     // before opening another target over this exact same TLS connection.
     auto echo = interop::echo_server();
     interop::check_tcp_echo(*ob, echo->port(), 4096);
-    EXPECT_EQ(srv.accepts(), 1u) << srv.log_text();
+    const auto lanes = srv.access_lanes();
+    ASSERT_EQ(lanes.size(), 2u) << srv.log_text();
+    EXPECT_EQ(lanes[0], lanes[1]) << srv.log_text();
     EXPECT_EQ(srv.log_text().find("LANE"), std::string::npos) << srv.log_text();
 }
 
@@ -250,7 +271,9 @@ TEST(MiuInterop, ReusesLaneAfterEnd) {
     s->close();  // Send uplink END and return the synchronized lane.
     auto echo = interop::echo_server();
     interop::check_tcp_echo(*ob, echo->port(), 4096);
-    EXPECT_EQ(srv.accepts(), 1u) << srv.log_text();
+    const auto lanes = srv.access_lanes();
+    ASSERT_EQ(lanes.size(), 2u) << srv.log_text();
+    EXPECT_EQ(lanes[0], lanes[1]) << srv.log_text();
 }
 
 TEST(MiuInterop, ReplacesClosedIdleLaneBeforeOpen) {
@@ -263,7 +286,87 @@ TEST(MiuInterop, ReplacesClosedIdleLaneBeforeOpen) {
     interop::check_tcp_echo(*ob, echo->port(), 4096);
     ASSERT_TRUE(srv.wait_log("DISCONNECT")) << srv.log_text();
     interop::check_tcp_echo(*ob, echo->port(), 4096);
-    EXPECT_EQ(srv.accepts(), 2u) << srv.log_text();
+    const auto lanes = srv.access_lanes();
+    ASSERT_EQ(lanes.size(), 2u) << srv.log_text();
+    EXPECT_NE(lanes[0], lanes[1]) << srv.log_text();
+}
+
+TEST(MiuInterop, TcpAndUotReuseSameLane) {
+    REQUIRE_MIU();
+    for (const bool udp_first : {false, true}) {
+        MiuServer srv({"-psk", kPsk});
+        ASSERT_TRUE(srv.ready()) << srv.log_text();
+        auto ob = make(srv.client());
+        ASSERT_TRUE(ob);
+        auto tcp = interop::echo_server();
+        interop::UdpEcho udp;
+        if (udp_first) interop::check_udp_echo(*ob, udp.port());
+        interop::check_tcp_echo(*ob, tcp->port(), 4096);
+        if (!udp_first) interop::check_udp_echo(*ob, udp.port());
+        const auto lanes = srv.access_lanes();
+        ASSERT_EQ(lanes.size(), 2u) << srv.log_text();
+        EXPECT_EQ(lanes[0], lanes[1]) << srv.log_text();
+    }
+}
+
+TEST(MiuInterop, WarmsAfterSecondOpenAndClosesIdleLanes) {
+    REQUIRE_MIU();
+    MiuServer srv({"-psk", kPsk});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    auto ob = make(srv.client("min-idle-session: 3"));
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    // A lone dial causes no speculative authentication traffic.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(srv.accepts(), 1u) << srv.log_text();
+    auto s = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+    s->write_all("a", 1, ms::net::after_ms(5000));
+    char c;
+    s->read_exact(&c, 1, ms::net::after_ms(5000));
+    EXPECT_EQ(c, 'a');
+    ASSERT_TRUE(srv.wait_accepts(4)) << srv.log_text();
+    EXPECT_EQ(srv.accepts(), 4u) << srv.log_text();
+    ASSERT_EQ(srv.access_lanes().size(), 2u) << srv.log_text();
+
+    // Third dial must use an already accepted spare lane while the first
+    // is in use; the pool may then replenish the consumed spare.
+    const auto accept_log = srv.log_text();
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    const auto opens = srv.access_lanes();
+    ASSERT_EQ(opens.size(), 3u) << srv.log_text();
+    EXPECT_NE(opens[0], opens[2]) << srv.log_text();
+    EXPECT_NE(accept_log.find(" ACCEPT " + opens[2]), std::string::npos) << srv.log_text();
+    ASSERT_TRUE(srv.wait_accepts(5)) << srv.log_text();
+    s->close();
+    ob.reset();
+    const auto dl = ms::net::after_ms(3000);
+    const auto disconnects = [&] {
+        const auto log = srv.log_text();
+        std::size_t count = 0;
+        for (std::size_t pos = 0; (pos = log.find(" DISCONNECT ", pos)) != std::string::npos; ++pos) ++count;
+        return count;
+    };
+    while (disconnects() < 5 && ms::net::Clock::now() < dl)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(disconnects(), 5u) << srv.log_text();
+}
+
+TEST(MiuInterop, ReapsIdleLaneWithoutNextDial) {
+    REQUIRE_MIU();
+    // Peer idle=11s clamps the client's newest-lane TTL to 6s. The
+    // unmodified Go server keeps this ended TCP stream's lane open.
+    MiuServer srv({"-psk", kPsk, "-idle", "11s"});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    auto ob = make(srv.client());
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    const auto lanes = srv.access_lanes();
+    ASSERT_EQ(lanes.size(), 1u) << srv.log_text();
+    const auto since = ms::net::Clock::now();
+    EXPECT_TRUE(srv.wait_log("DISCONNECT " + lanes[0], 9000)) << srv.log_text();
+    EXPECT_GE(ms::net::Clock::now() - since, std::chrono::seconds(5));
 }
 
 TEST(MiuInterop, WaitingReadAllowsWrite) {

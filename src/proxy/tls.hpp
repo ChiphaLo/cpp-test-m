@@ -34,6 +34,7 @@ struct TlsSecurity;
 struct TlsConfig {
     bool enabled = false;
     std::string sni;
+    std::string verify_name;
     std::vector<std::string> alpn;
     bool skip_verify = false;
     std::string fingerprint;         // SHA-256 pin of the server certificate (hex)

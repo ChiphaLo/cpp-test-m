@@ -90,6 +90,8 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
     c.alpn = o.list("alpn");
     c.skip_verify = o.boolean("skip-cert-verify");
     c.fingerprint = o.str("fingerprint");
+    c.verify_name = o.str("name-cert-verify");
+    if (c.verify_name.find('\0') != std::string::npos) fail("tls: invalid name-cert-verify");
     c.client_fingerprint = o.str("client-fingerprint");
     c.ech = parse_ech_config(o);
     if (o.valid() && o.node()["reality-opts"].IsDefined()) {
@@ -97,6 +99,7 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
         if (!valid_server_name(c.sni)) fail("REALITY: servername must be a DNS name");
         if (c.ech.enabled) fail("REALITY: ECH is unsupported");
         if (!c.fingerprint.empty()) fail("REALITY: certificate fingerprint pinning is unsupported");
+        if (!c.verify_name.empty()) fail("REALITY: name-cert-verify is unsupported");
         if (!o.str("certificate").empty() || !o.str("private-key").empty())
             fail("REALITY: client certificates are unsupported");
     } else {
@@ -173,6 +176,8 @@ StreamPtr ech_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     m.alpn = cfg.alpn;
     m.verify = !cfg.skip_verify;
     m.pin_sha256 = cfg.fingerprint;
+    if (!cfg.verify_name.empty() && m.pin_sha256.empty())
+        m.verify_chain = [name = cfg.verify_name](const auto& chain) { tls_verify_chain(chain, name); };
     m.ech_config_list = ech_config_list(cfg.ech, cfg.sni);
     return minitls_client(std::move(s), m, dl);
 }
@@ -185,11 +190,15 @@ std::string ech_config_list(const EchConfig& ech, const std::string& sni) {
 }
 
 StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
-    if (cfg.security) return tls_security_handshake(std::move(s), cfg, dl);
+    if (cfg.security) {
+        if (!cfg.verify_name.empty()) fail("tls: name-cert-verify is unsupported with this TLS replacement");
+        return tls_security_handshake(std::move(s), cfg, dl);
+    }
     if (cfg.reality.enabled) return reality_handshake(std::move(s), cfg, dl);
     if (cfg.ech.enabled) return ech_handshake(std::move(s), cfg, dl);
     net::TlsOptions o;
     o.sni = cfg.sni;
+    o.verify_name = cfg.verify_name;
     o.verify = !cfg.skip_verify;
     o.alpn_list = cfg.alpn;
     o.pin_sha256 = cfg.fingerprint;

@@ -276,7 +276,6 @@ Realm::Realm(const Opts& o) : token_(o.str("token")), stun_servers_(o.list("stun
     while (!controller_.path.empty() && controller_.path.back() == '/') controller_.path.pop_back();
     controller_.path += "/v1/" + path_segment(id) + "/connect";
     tls_ = parse_tls(o, controller_.host, "sni");
-    if (!o.str("name-cert-verify").empty()) fail("realm: name-cert-verify is not supported");
     if (!tls_.alpn.empty() && std::find(tls_.alpn.begin(), tls_.alpn.end(), "http/1.1") == tls_.alpn.end())
         fail("realm: controller ALPN must allow http/1.1");
     tls_.alpn = {"http/1.1"};

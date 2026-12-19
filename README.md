@@ -162,7 +162,7 @@ congestion-controller: cubic
 ```
 
 - Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持 Salamander 和 Gecko（`obfs: gecko`；`obfs-min-packet-size` / `obfs-max-packet-size` 默认 512 / 1200 字节）。转发的 UDP 载荷支持分片与重组，单个载荷上限为 4096 字节。
-- Hysteria2 的 `realm-opts` 支持 STUN 地址发现、Realm 控制端协商、UDP 打洞，并用打洞的同一个 socket 发起 QUIC。与端口跳跃互斥。控制面使用 HTTP/1.1，支持 HTTPS；暂不支持只提供 HTTP/2 的控制端及控制端专用的 `name-cert-verify`。部署时建议用启用证书校验的 HTTPS，保护控制端的 Bearer 令牌。
+- Hysteria2 的 `realm-opts` 支持 STUN 地址发现、Realm 控制端协商、UDP 打洞，并用打洞的同一个 socket 发起 QUIC。与端口跳跃互斥。控制面使用 HTTP/1.1，支持 HTTPS 和独立的 `name-cert-verify`；暂不支持只提供 HTTP/2 的控制端。部署时建议用启用证书校验的 HTTPS，保护控制端的 Bearer 令牌。
 - **Brutal** 使用 `down` 向服务端声明接收速率，`up` 指定上传目标，裸数字以 Mbps 计。认证成功后，若 `up` 大于零且服务端未要求自动探测，客户端按 `up` 与服务端非零接收上限的较小值启用 Brutal。控制器根据 RTT、确认包和丢包调整拥塞窗口及发包间隔，丢包补偿最多增加 25% 的发送速率。未指定上传速率或收到 `auto` 时使用 BBR。
 - **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
 - TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
@@ -206,9 +206,9 @@ Mieru 按 mieru v3.38 实现，`transport: TCP` 与 `transport: UDP` 两种底�
 
 ## Miu
 
-Miu 按 mihomo 的 `transport/miu` 实现。每条 TLS 1.3 通道先发 PSK 的 SHA-256 令牌、填充和设置帧；同一时刻只用 OPEN、DATA、END 帧承载一条流，上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新方案会继续生效。`udp: true` 时 UDP 走专用通道上的 UoT v2。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。
+Miu 按 mihomo 的 `transport/miu` 实现。每条 TLS 1.3 通道先发 PSK 的 SHA-256 令牌、填充和设置帧；同一时刻只用 OPEN、DATA、END 帧承载一条流，上行的前几个包按填充方案切成指定长度的 TLS 记录，服务端推送的新方案会继续生效。`udp: true` 时走 UoT v2，与 TCP 共用连接池。支持 `sni` / `servername`、`alpn`、`skip-cert-verify`、`fingerprint` 和 `reality-opts`（需同时设置 `client-fingerprint`）。
 
-TCP 在双方完成 END 交换后复用通道；流提前关闭时先发 RESET，只在限定时间内收到 END 才回收。每个出站保留最多 32 条空闲通道，使用时清理过期项；`idle-session-timeout` 默认 30 秒，最近回收的 4 条保暖至少 120 秒，也受服务端公布的空闲时限约束。不会按 `min-idle-session` 在后台预建连接。客户端声明 `raw=0`，不在外层 TLS 之外直传 raw 数据。
+TCP 和 UoT 在双方完成 END 交换后才复用通道；流提前关闭时先发 RESET，只在限定时间内收到 END 才回收。每个出站最多保留 32 条空闲通道并定时清理；`idle-session-timeout` 默认 30 秒，最近回收的 4 条保暖至少 120 秒，也受服务端公布的空闲时限约束。第二次拨号与前一次间隔不超过 10 秒时，后台开始按 `min-idle-session`（默认 2）补充空闲通道；C++ 版串行预建。客户端声明 `raw=0`，不在外层 TLS 之外直传 raw 数据。
 
 ## sing-mux（`smux`）
 

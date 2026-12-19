@@ -50,6 +50,7 @@ func main() {
 	padding := flag.String("padding", "", `padding scheme, lines separated by "\n" or ";"`)
 	noRaw := flag.Bool("no-raw", false, "declare raw=0")
 	laneLifetime := flag.Duration("lane-lifetime", 0, "close each accepted test lane after this duration")
+	idle := flag.Duration("idle", 0, "advertised server lane idle timeout")
 	flag.Parse()
 	log.SetOutput(os.Stderr)
 
@@ -58,8 +59,9 @@ func main() {
 		Users:         []miu.User{{Name: "u", PSK: *psk}},
 		PaddingScheme: scheme,
 		DisableRaw:    *noRaw,
+		IdleTimeout:   *idle,
 		OnAccess: func(a miu.Access) {
-			log.Printf("ACCESS %s %s %s", a.User, a.Network, a.Target)
+			log.Printf("ACCESS %s %s %s %s", a.User, a.Network, a.Target, a.Remote)
 		},
 		OnClose: func(a miu.Access, t miu.Traffic) {
 			log.Printf("CLOSE %s %s up=%d down=%d", a.Network, a.Target, t.Up, t.Down)
@@ -81,9 +83,9 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Print("ACCEPT")
+		log.Printf("ACCEPT %s", c.RemoteAddr())
 		go func() {
-			defer log.Print("DISCONNECT")
+			defer log.Printf("DISCONNECT %s", c.RemoteAddr())
 			if *laneLifetime > 0 {
 				t := time.AfterFunc(*laneLifetime, func() { c.Close() })
 				defer t.Stop()

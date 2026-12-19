@@ -22,6 +22,7 @@ struct TlsOptions {
     // Feed the TLS engine one record at a time, so that bytes following a
     // record stay unread in the inner stream (needed by XTLS Vision).
     bool record_at_a_time = false;
+    std::string verify_name;  // optional certificate name independent of SNI
 };
 
 // Extra access to an established TLS stream created by tls_client.

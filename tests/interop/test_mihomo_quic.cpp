@@ -117,15 +117,16 @@ TEST(MihomoHysteria2, VerifiesClientIdentity) {
     expect_rejected(node, "certificate verification failed");
 }
 
-TEST(MihomoHysteria2, RealmControllerAndPunch) {
+void check_realm(bool https) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     testsupport::StunServer stun;
     const auto realm_port = std::to_string(interop::free_port());
     const std::string controller = "{name: control, type: hysteria2-realm, listen: 127.0.0.1, port: " +
-        realm_port + ", token: realm-secret}";
-    const std::string options = "{enable: true, server-url: 'http://127.0.0.1:" + realm_port +
+        realm_port + ", token: realm-secret" + (https ? ", certificate: {CERT}, private-key: {KEY}" : "") + "}";
+    const std::string options = std::string("{enable: true, server-url: '") + (https ? "https" : "http") +
+        "://127.0.0.1:" + realm_port +
         "', token: realm-secret, realm-id: local-interop, stun-servers: ['127.0.0.1:" + std::to_string(stun.port()) +
-        "']}";
+        "']" + (https ? ", sni: example.com, skip-cert-verify: true" : "") + "}";
     interop::QuicCase test(QuicMode::Hysteria2);
     test.listener.pop_back();
     test.listener += ", realm-opts: " + options + "}";
@@ -147,10 +148,18 @@ TEST(MihomoHysteria2, RealmControllerAndPunch) {
     }
     node["realm-opts"]["token"] = "invalid-token";
     expect_rejected(node, "controller returned HTTP 401");
+    if (https) {
+        node["realm-opts"]["token"] = "realm-secret";
+        node["realm-opts"]["name-cert-verify"] = "example.com";
+        expect_rejected(node, "failed to verify certificate");
+    }
     node["ports"] = "443,8443";
     EXPECT_FALSE(ms::proxy::make_outbound(node, err));
     EXPECT_NE(err.find("mutually exclusive"), std::string::npos);
 }
+
+TEST(MihomoHysteria2, RealmControllerAndPunch) { check_realm(false); }
+TEST(MihomoHysteria2, RealmHttpsControllerAndPunch) { check_realm(true); }
 
 // sing-mux wraps any outbound: one h2mux session per dial over a Hysteria2
 // stream, with UDP inside the mux instead of QUIC datagrams.
