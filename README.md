@@ -57,7 +57,7 @@ ctest --test-dir build --output-on-failure
 - **测试项**：全部上游 matrix —— `TEST_PING_*`、`TEST_HTTP_CODE`、`SPEED_*` / `USPEED_*`、`UDP_TYPE`（STUN NAT 类型）、
   `GEOIP_INBOUND` / `GEOIP_OUTBOUND`（在线查询或本地 mmdb）、`TEST_HIJACK_DETECTION`、`TEST_SCRIPT`、`DEBUG_SLEEP`。
 - **脚本引擎**：QuickJS-ng 运行上游的 `predefined.js`、默认 GeoIP / IP 脚本，提供 `print`、`console`、`fetch`、`netcat` 等宿主函数。
-- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、GostRelay、X365、Hysteria2 和 TUIC。
+- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、GostRelay、X365、Hysteria2 和 TUIC；DNS 服务列表包含 `mihomo://<base64 YAML>` 时，按其中的 hosts/nameserver 解析并改写节点 `server`，同时保留原域名用于 SNI。
 - **命令行**：`server` / `script` / `misc` / `-version`，参数解析行为与 Go `flag` 包一致。
 
 ## VMess 与 VLESS 的支持范围
@@ -270,7 +270,6 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 - `fetch` 返回的 cookie 中 `Expires` 为 `null`、`SameSite` 为 0、`Unparsed` 为 `null`。
 - 宏的执行顺序固定（Go 遍历 map 时顺序随机）。
 - 测速下载不发送 `Accept-Encoding: gzip`；ping 的耗时按首字节计算。
-- Clash vendor 不支持 mihomo 特有的 `mihomo://` DNS 改写。
 - WebSocket 101 响应带有 `Server: Boost.Beast` 头（gorilla 不带），客户端不检查此头。
 - Unix socket 连接因无法解析来源 IP 会被 IP 过滤拒绝，这与 Go 版的行为一致（保留了这一怪异行为）。
 

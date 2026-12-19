@@ -25,8 +25,11 @@ public:
 private:
     std::string name_;
     std::string payload_;
+    std::vector<std::string> dns_servers_;
     proxy::OutboundPtr outbound_;
     std::string error_;
+
+    void rebuild();
 };
 
 }  // namespace ms::vendors

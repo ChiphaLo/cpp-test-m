@@ -194,6 +194,52 @@ TEST(ClashVendor, ProxyInfoAndUnsupported) {
     EXPECT_FALSE(vendors::build("Nope", "n", "")->operational());
 }
 
+TEST(ClashVendor, MihomoDnsRewritesProxyServer) {
+    const std::string yaml =
+        "dns:\n"
+        "  enable: true\n"
+        "  ipv6: true\n"
+        "hosts:\n"
+        "  relay.corp.test:\n"
+        "    - '2001:db8::1'\n"
+        "    - 10.20.30.40\n";
+    const std::string token = "mihomo://" + core::base64_std(yaml);
+    auto v = vendors::build("Clash", "node",
+                            "{name: node, type: ss, server: relay.corp.test, port: 8388, "
+                            "cipher: aes-128-gcm, password: x}");
+    ASSERT_TRUE(v->operational());
+    EXPECT_EQ(v->proxy_info().Address, "relay.corp.test:8388");
+
+    v->set_dns_servers({token});
+    ASSERT_TRUE(v->operational());
+    EXPECT_EQ(v->proxy_info().Address, "10.20.30.40:8388");
+
+    // A later empty DNS list must rebuild from the original domain, not from
+    // the previously rewritten node.
+    v->set_dns_servers({});
+    ASSERT_TRUE(v->operational());
+    EXPECT_EQ(v->proxy_info().Address, "relay.corp.test:8388");
+}
+
+TEST(ClashVendor, MihomoDnsLeavesUnresolvedOrNonTokenServerAlone) {
+    auto plain = vendors::build("Clash", "node",
+                                 "{name: node, type: ss, server: relay.corp.test, port: 8388, "
+                                 "cipher: aes-128-gcm, password: x}");
+    ASSERT_TRUE(plain->operational());
+    plain->set_dns_servers({"8.8.8.8"});
+    EXPECT_EQ(plain->proxy_info().Address, "relay.corp.test:8388");
+    plain->set_dns_servers({"mihomo://not-base64!!"});
+    ASSERT_TRUE(plain->operational());
+    EXPECT_EQ(plain->proxy_info().Address, "relay.corp.test:8388");
+
+    auto literal = vendors::build("Clash", "node",
+                                  "{name: node, type: ss, server: 192.0.2.10, port: 8388, "
+                                  "cipher: aes-128-gcm, password: x}");
+    ASSERT_TRUE(literal->operational());
+    literal->set_dns_servers({"mihomo://not-base64!!"});
+    EXPECT_EQ(literal->proxy_info().Address, "192.0.2.10:8388");
+}
+
 TEST(Dns, BuildAndParse) {
     std::string q = net::dns_build_query("example.com", 1, 0x1234);
     ASSERT_GE(q.size(), 12u + 13u + 4u);
