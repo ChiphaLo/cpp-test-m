@@ -19,9 +19,31 @@
 #include "net/tls_internal.hpp"
 #include "proxy/brutal.h"
 #include "proxy/crypto.hpp"
+#include "proxy/quic_jls.hpp"
+
+// From ngtcp2's crypto/shared.h (not installed as a public header; the
+// symbols are in libngtcp2_crypto). Only the JLS handshake uses them, to
+// drive packet protection without an OpenSSL TLS object. The ngtcp2
+// version is pinned in cmake/Dependencies.cmake.
+extern "C" {
+ngtcp2_crypto_aead* ngtcp2_crypto_aead_init(ngtcp2_crypto_aead* aead, void* aead_native_handle);
+int ngtcp2_crypto_derive_and_install_initial_key(ngtcp2_conn* conn, uint8_t* rx_secret, uint8_t* tx_secret,
+                                                 uint8_t* initial_secret, uint8_t* rx_key, uint8_t* rx_iv,
+                                                 uint8_t* rx_hp, uint8_t* tx_key, uint8_t* tx_iv, uint8_t* tx_hp,
+                                                 uint32_t version, const ngtcp2_cid* client_dcid);
+int ngtcp2_crypto_derive_packet_protection_key(uint8_t* key, uint8_t* iv, uint8_t* hp, uint32_t version,
+                                               const ngtcp2_crypto_aead* aead, const ngtcp2_crypto_md* md,
+                                               const uint8_t* secret, size_t secretlen);
+int ngtcp2_crypto_hkdf_expand_label(uint8_t* dest, size_t destlen, const ngtcp2_crypto_md* md,
+                                    const uint8_t* secret, size_t secretlen, const uint8_t* label, size_t labellen);
+}
 
 namespace ms::proxy {
 namespace {
+
+// Packet limits per AEAD (RFC 9001 section 6.6), as in crypto/shared.h.
+constexpr std::uint64_t kMaxEncryptionAesGcm = 1ULL << 23, kMaxDecryptionFailureAesGcm = 1ULL << 52;
+constexpr std::uint64_t kMaxEncryptionChaCha = 1ULL << 62, kMaxDecryptionFailureChaCha = 1ULL << 36;
 
 using Byte = std::uint8_t;
 using Id = std::int64_t;
@@ -84,6 +106,8 @@ struct Rx {
     std::string data;
     std::size_t pos = 0;
     bool fin = false, reset = false;
+    bool announced = false;  // queued for accept_uni_stream
+    bool credited = false;
 };
 
 class Session final : public QuicSession, public std::enable_shared_from_this<Session> {
@@ -102,7 +126,14 @@ public:
     void connect(const Opts& o, Deadline dl) {
         static const int crypto_init = ngtcp2_crypto_ossl_init();
         if (crypto_init != 0) fail("quic: failed to initialize OpenSSL");
-        configure_tls(o);
+        if (options_.jls) {
+            auto name = o.str("sni");
+            if (name.empty()) name = o.str("servername");
+            if (name.empty()) name = o.str("server");
+            jls_ = std::make_unique<QuicJlsClient>(name, options_.alpn, options_.jls_username, options_.jls_password);
+        } else {
+            configure_tls(o);
+        }
         sockaddr_storage local{}, remote{};
         const auto llen = address(local, udp_.conn->local_endpoint());
         const auto rlen = address(remote, udp_.server);
@@ -128,16 +159,21 @@ public:
         ngtcp2_cid dcid{}, scid{};
         dcid.datalen = scid.datalen = 12;
         if (RAND_bytes(dcid.data, 12) != 1 || RAND_bytes(scid.data, 12) != 1) fail("quic: random CID failed");
-        const auto cb = callbacks();
-        check(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_.path, NGTCP2_PROTO_VER_V1,
-                                     &cb, &settings, &p, nullptr, this));
-        ngtcp2_conn_set_tls_native_handle(conn_, tls_);
+        const auto cb = callbacks(options_.jls);
+        const std::uint32_t version = options_.version == 2 ? NGTCP2_PROTO_VER_V2 : NGTCP2_PROTO_VER_V1;
+        check(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_.path, version, &cb, &settings, &p, nullptr, this));
+        if (tls_) ngtcp2_conn_set_tls_native_handle(conn_, tls_);
+        if (options_.keep_alive_ms) ngtcp2_conn_set_keep_alive_timeout(conn_, options_.keep_alive_ms * NGTCP2_MILLISECONDS);
         while (!ngtcp2_conn_get_handshake_completed2(conn_)) pump(dl);
-        net::check_tls_pin(ssl_, options_.pin);
-        const unsigned char* alpn;
-        unsigned int len;
-        SSL_get0_alpn_selected(ssl_, &alpn, &len);
-        if (!len) fail("quic: no ALPN negotiated");
+        if (jls_) {
+            if (jls_->alpn().empty()) fail("quic: no ALPN negotiated");
+        } else {
+            net::check_tls_pin(ssl_, options_.pin);
+            const unsigned char* alpn;
+            unsigned int len;
+            SSL_get0_alpn_selected(ssl_, &alpn, &len);
+            if (!len) fail("quic: no ALPN negotiated");
+        }
         flush(dl);
     }
 
@@ -166,6 +202,14 @@ public:
         } catch (...) {
             // Best effort: the next write or read on the session sends it.
         }
+    }
+    StreamPtr accept_uni_stream(Deadline dl) override {
+        if (!options_.incremental_uni) fail("quic: incremental unidirectional streams are off");
+        ready(dl);
+        while (new_uni_.empty()) pump(dl);
+        const Id id = new_uni_.front();
+        new_uni_.pop_front();
+        return std::make_unique<Stream>(shared_from_this(), id);
     }
     std::string recv_uni(Deadline dl) override {
         ready(dl);
@@ -196,6 +240,32 @@ public:
         datagrams_.pop_front();
         return packet;
     }
+    void poll(Deadline dl) override {
+        ready(dl);
+        pump(dl);
+    }
+    bool try_recv_datagram(std::string& out) override {
+        if (datagrams_.empty()) return false;
+        out = std::move(datagrams_.front());
+        datagrams_.pop_front();
+        return true;
+    }
+    StreamPtr try_accept_uni_stream() override {
+        if (!options_.incremental_uni || new_uni_.empty()) return nullptr;
+        const Id id = new_uni_.front();
+        new_uni_.pop_front();
+        return std::make_unique<Stream>(shared_from_this(), id);
+    }
+    std::size_t buffered(net::Stream& stream) const override {
+        auto* s = dynamic_cast<Stream*>(&stream);
+        if (!s) return 0;
+        if (closed_) return SIZE_MAX;
+        const auto it = rx_.find(s->id());
+        if (it == rx_.end()) return SIZE_MAX;
+        const auto& r = it->second;
+        if (!r.data.empty()) return r.data.size() - r.pos;
+        return r.fin || r.reset ? SIZE_MAX : 0;
+    }
     std::size_t max_datagram_size() const override {
         if (closed_) return 0;
         const auto* params = ngtcp2_conn_get_remote_transport_params2(conn_);
@@ -210,6 +280,7 @@ public:
             next_hop_ = net::Clock::now() + options_.hopping->interval();
     }
     std::string export_key(std::string_view label, std::string_view context, std::size_t size) override {
+        if (!ssl_) fail("quic: TLS exporter unavailable");
         std::string key(size, '\0');
         if (SSL_export_keying_material(ssl_, reinterpret_cast<Byte*>(key.data()), size, label.data(),
                                        label.size(), bytes(context), context.size(), 1) != 1)
@@ -272,7 +343,16 @@ private:
             fail("quic: invalid ALPN list");
     }
 
-    static ngtcp2_callbacks callbacks();
+    static ngtcp2_callbacks callbacks(bool jls);
+    // The JLS handshake (QuicJlsClient) in place of ngtcp2_crypto_ossl.
+    static int jls_client_initial(ngtcp2_conn* conn, void* user);
+    static int jls_recv_crypto(ngtcp2_conn* conn, ngtcp2_encryption_level level, std::uint64_t,
+                               const Byte* data, std::size_t len, void* user);
+    int jls_progress();
+    static int jls_update_key(ngtcp2_conn* conn, Byte* rx_secret, Byte* tx_secret, ngtcp2_crypto_aead_ctx* rx_aead_ctx,
+                              Byte* rx_iv, ngtcp2_crypto_aead_ctx* tx_aead_ctx, Byte* tx_iv,
+                              const Byte* current_rx_secret, const Byte* current_tx_secret, std::size_t secretlen,
+                              void* user);
     void ready(Deadline dl) const {
         if (closed_) throw NetError(NetError::Kind::Closed, "quic: closed");
         if (net::Clock::now() >= dl) throw NetError(NetError::Kind::Timeout, "quic: deadline exceeded");
@@ -291,7 +371,8 @@ private:
             throw NetError(NetError::Kind::Timeout, "quic: connection timeout");
         if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING)
             throw NetError(NetError::Kind::Closed, "quic: peer closed connection");
-        if (rv == NGTCP2_ERR_CRYPTO) {
+        if (!jls_error_.empty()) fail("quic: " + jls_error_);
+        if (rv == NGTCP2_ERR_CRYPTO && ssl_) {
             const long result = SSL_get_verify_result(ssl_);
             if (result != X509_V_OK)
                 fail(std::string("quic: certificate verification failed: ") + X509_verify_cert_error_string(result));
@@ -379,7 +460,14 @@ private:
         auto& r = rx_.at(id);
         while (r.data.empty()) {
             if (r.reset) throw NetError(NetError::Kind::Closed, "quic: stream reset");
-            if (r.fin) return 0;
+            if (r.fin) {
+                // A finished server stream frees one stream credit.
+                if ((id & 3) == 3 && !r.credited) {
+                    r.credited = true;
+                    ngtcp2_conn_extend_max_streams_uni(conn_, 1);
+                }
+                return 0;
+            }
             pump(dl);
         }
         const auto got = r.data.copy(static_cast<char*>(dst), n, r.pos);
@@ -411,7 +499,132 @@ private:
     Deadline next_hop_ = Deadline::max();
     std::uint16_t previous_port_ = 0;
     std::deque<std::string> uni_, datagrams_;
+    std::deque<Id> new_uni_;
+    std::unique_ptr<QuicJlsClient> jls_;
+    std::string jls_error_;
+    bool jls_hs_installed_ = false, jls_tp_set_ = false, jls_done_ = false;
 };
+
+int Session::jls_client_initial(ngtcp2_conn* conn, void* user) {
+    auto& s = *static_cast<Session*>(user);
+    try {
+        if (ngtcp2_crypto_derive_and_install_initial_key(conn, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                         nullptr, nullptr, nullptr,
+                                                         ngtcp2_conn_get_client_chosen_version2(conn),
+                                                         ngtcp2_conn_get_dcid2(conn)) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        std::string tp(512, '\0');
+        const auto n = ngtcp2_conn_encode_local_transport_params2(conn, reinterpret_cast<Byte*>(tp.data()), tp.size());
+        if (n < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+        tp.resize(static_cast<std::size_t>(n));
+        const std::string hello = s.jls_->client_hello(tp);
+        return ngtcp2_conn_submit_crypto_data(conn, NGTCP2_ENCRYPTION_LEVEL_INITIAL, bytes(hello), hello.size());
+    } catch (const std::exception& e) {
+        s.jls_error_ = e.what();
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+}
+
+int Session::jls_recv_crypto(ngtcp2_conn*, ngtcp2_encryption_level level, std::uint64_t, const Byte* data,
+                             std::size_t len, void* user) {
+    auto& s = *static_cast<Session*>(user);
+    try {
+        const int l = level == NGTCP2_ENCRYPTION_LEVEL_INITIAL     ? 0
+                      : level == NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE ? 1
+                      : level == NGTCP2_ENCRYPTION_LEVEL_1RTT      ? 2
+                                                                   : -1;
+        s.jls_->feed(l, std::string_view(reinterpret_cast<const char*>(data), len));
+        return s.jls_progress();
+    } catch (const std::exception& e) {
+        s.jls_error_ = e.what();
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+}
+
+// quic-go (and so jls-quic-go in mihomo) derives the next 1-RTT secret with
+// "quic ku" under QUIC v2 as well, where RFC 9369 says "quicv2 ku". quic-go
+// updates keys after its first 100 packets, so ngtcp2's own callback would
+// stall a v2 connection there. Keys and IVs keep the v2 labels.
+int Session::jls_update_key(ngtcp2_conn* conn, Byte* rx_secret, Byte* tx_secret, ngtcp2_crypto_aead_ctx* rx_aead_ctx,
+                            Byte* rx_iv, ngtcp2_crypto_aead_ctx* tx_aead_ctx, Byte* tx_iv,
+                            const Byte* current_rx_secret, const Byte* current_tx_secret, std::size_t secretlen,
+                            void*) {
+    static constexpr Byte label[] = {'q', 'u', 'i', 'c', ' ', 'k', 'u'};
+    const auto* ctx = ngtcp2_conn_get_crypto_ctx(conn);
+    const auto version = ngtcp2_conn_get_negotiated_version2(conn);
+    const auto ivlen = ngtcp2_crypto_packet_protection_ivlen(&ctx->aead);
+    Byte rx_key[64], tx_key[64];
+    int rv = -1;
+    if (ngtcp2_crypto_hkdf_expand_label(rx_secret, secretlen, &ctx->md, current_rx_secret, secretlen, label,
+                                        sizeof label) == 0 &&
+        ngtcp2_crypto_hkdf_expand_label(tx_secret, secretlen, &ctx->md, current_tx_secret, secretlen, label,
+                                        sizeof label) == 0 &&
+        ngtcp2_crypto_derive_packet_protection_key(rx_key, rx_iv, nullptr, version, &ctx->aead, &ctx->md, rx_secret,
+                                                   secretlen) == 0 &&
+        ngtcp2_crypto_derive_packet_protection_key(tx_key, tx_iv, nullptr, version, &ctx->aead, &ctx->md, tx_secret,
+                                                   secretlen) == 0 &&
+        ngtcp2_crypto_aead_ctx_decrypt_init(rx_aead_ctx, &ctx->aead, rx_key, ivlen) == 0) {
+        if (ngtcp2_crypto_aead_ctx_encrypt_init(tx_aead_ctx, &ctx->aead, tx_key, ivlen) == 0) rv = 0;
+        else ngtcp2_crypto_aead_ctx_free(rx_aead_ctx);
+    }
+    OPENSSL_cleanse(rx_key, sizeof rx_key);
+    OPENSSL_cleanse(tx_key, sizeof tx_key);
+    return rv == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+// Installs the secrets that the handshake has produced so far.
+int Session::jls_progress() {
+    auto& j = *jls_;
+    if (j.handshake_ready() && !jls_hs_installed_) {
+        ngtcp2_crypto_ctx ctx{};
+        const auto suite = j.cipher_suite();
+        if (suite == 0x1303) {
+            ngtcp2_crypto_aead_init(&ctx.aead, const_cast<EVP_CIPHER*>(EVP_chacha20_poly1305()));
+            ctx.hp.native_handle = const_cast<EVP_CIPHER*>(EVP_chacha20());
+            ctx.max_encryption = kMaxEncryptionChaCha;
+            ctx.max_decryption_failure = kMaxDecryptionFailureChaCha;
+        } else {
+            const bool big = suite == 0x1302;
+            ngtcp2_crypto_aead_init(&ctx.aead, const_cast<EVP_CIPHER*>(big ? EVP_aes_256_gcm() : EVP_aes_128_gcm()));
+            ctx.hp.native_handle = const_cast<EVP_CIPHER*>(big ? EVP_aes_256_ecb() : EVP_aes_128_ecb());
+            ctx.max_encryption = kMaxEncryptionAesGcm;
+            ctx.max_decryption_failure = kMaxDecryptionFailureAesGcm;
+        }
+        ctx.md.native_handle = const_cast<EVP_MD*>(suite == 0x1302 ? EVP_sha384() : EVP_sha256());
+        ngtcp2_conn_set_crypto_ctx(conn_, &ctx);
+        const auto& rx = j.server_handshake_secret();
+        const auto& tx = j.client_handshake_secret();
+        if (ngtcp2_crypto_derive_and_install_rx_key(conn_, nullptr, nullptr, nullptr, NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE,
+                                                    bytes(rx), rx.size()) != 0 ||
+            ngtcp2_crypto_derive_and_install_tx_key(conn_, nullptr, nullptr, nullptr, NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE,
+                                                    bytes(tx), tx.size()) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        jls_hs_installed_ = true;
+    }
+    if (!j.server_transport_params().empty() && !jls_tp_set_) {
+        const auto& tp = j.server_transport_params();
+        if (ngtcp2_conn_decode_and_set_remote_transport_params(conn_, bytes(tp), tp.size()) != 0) {
+            jls_error_ = "invalid QUIC transport parameters from the server";
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        jls_tp_set_ = true;
+    }
+    if (j.complete() && !jls_done_) {
+        const auto& rx = j.server_app_secret();
+        const auto& tx = j.client_app_secret();
+        if (ngtcp2_crypto_derive_and_install_rx_key(conn_, nullptr, nullptr, nullptr, NGTCP2_ENCRYPTION_LEVEL_1RTT,
+                                                    bytes(rx), rx.size()) != 0 ||
+            ngtcp2_crypto_derive_and_install_tx_key(conn_, nullptr, nullptr, nullptr, NGTCP2_ENCRYPTION_LEVEL_1RTT,
+                                                    bytes(tx), tx.size()) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        const auto& fin = j.client_finished();
+        if (ngtcp2_conn_submit_crypto_data(conn_, NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE, bytes(fin), fin.size()) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        ngtcp2_conn_tls_handshake_completed(conn_);
+        jls_done_ = true;
+    }
+    return 0;
+}
 
 void Session::write(Id id, std::string_view data, bool fin, Deadline dl) try {
     do {
@@ -459,15 +672,15 @@ void Session::write(Id id, std::string_view data, bool fin, Deadline dl) try {
     throw;
 }
 
-ngtcp2_callbacks Session::callbacks() {
+ngtcp2_callbacks Session::callbacks(bool jls) {
     ngtcp2_callbacks c{};
-    c.client_initial = ngtcp2_crypto_client_initial_cb;
-    c.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    c.client_initial = jls ? &Session::jls_client_initial : ngtcp2_crypto_client_initial_cb;
+    c.recv_crypto_data = jls ? &Session::jls_recv_crypto : ngtcp2_crypto_recv_crypto_data_cb;
     c.encrypt = ngtcp2_crypto_encrypt_cb;
     c.decrypt = ngtcp2_crypto_decrypt_cb;
     c.hp_mask = ngtcp2_crypto_hp_mask_cb;
     c.recv_retry = ngtcp2_crypto_recv_retry_cb;
-    c.update_key = ngtcp2_crypto_update_key_cb;
+    c.update_key = jls ? &Session::jls_update_key : ngtcp2_crypto_update_key_cb;
     c.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     c.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     c.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
@@ -493,11 +706,17 @@ ngtcp2_callbacks Session::callbacks() {
                 r.data.erase(0, r.pos);
                 r.pos = 0;
             }
-            if (r.data.size() + len > (uni ? kMaxUni : kMaxBuffered)) return NGTCP2_ERR_CALLBACK_FAILURE;
+            const bool incremental = uni && s.options_.incremental_uni;
+            if (incremental && !r.announced) {
+                r.announced = true;
+                s.new_uni_.push_back(id);
+            }
+            if (r.data.size() + len > (uni && !incremental ? kMaxUni : kMaxBuffered))
+                return NGTCP2_ERR_CALLBACK_FAILURE;
             if (len) r.data.append(reinterpret_cast<const char*>(data), len);
             if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
                 r.fin = true;
-                if (uni) {
+                if (uni && !incremental) {
                     if (s.uni_.size() >= kMaxPackets) return NGTCP2_ERR_CALLBACK_FAILURE;
                     s.uni_.push_back(std::move(r.data));
                     s.rx_.erase(id);
@@ -536,7 +755,7 @@ ngtcp2_callbacks Session::callbacks() {
             for (const auto& chunk : it->second.pending) s.buffered_ -= chunk.data->size();
             s.tx_.erase(it);
         }
-        if ((id & 3) == 3) s.rx_.erase(id);
+        if ((id & 3) == 3 && !s.options_.incremental_uni) s.rx_.erase(id);
         else if (auto it = s.rx_.find(id); it != s.rx_.end()) {
             it->second.fin = true;
             if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) it->second.reset = true;

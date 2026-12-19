@@ -201,9 +201,18 @@ Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道
 - `brutal-opts` 在每个新会话上先做一次带宽交换，把 `down` 告诉服务端；服务端未开启或开启失败时拨号报 `brutal exchange: remote error: …`。与 Go 版一样，本地套接字设置 TCP Brutal 拥塞控制失败不影响连接，C++ 版直接跳过这一步。
 - 与 mihomo 的差异：每次拨号和每个 UDP 关联单独建立会话，流关闭即关闭会话，不做会话池，因此 `max-connections`、`min-streams` 和 `max-streams` 只做解析；`statistic` 不起作用。
 
+## ShadowQuic
+
+ShadowQuic 按 mihomo 的 `transport/shadowquic` 实现：QUIC（`quic-versions` 取 `v1` 或 `v2`，默认 v1）上的 TLS 1.3 握手用 JLS 认证，不需要服务端证书。OpenSSL 不允许改写 ClientHello 的随机数，因此这里用一个只支持 TLS 1.3 的小型客户端（`src/proxy/quic_jls.cpp`）接到 ngtcp2 上；认证失败时服务端会把连接转给 `jls-upstream`，客户端握手失败。
+
+- TCP 用命令 `0x01`；UDP 默认走 QUIC 数据报（`0x03`），`udp-over-stream: true` 时走单向流（`0x04`）。
+- `up` / `down` 不为空时，与 mihomo 一样在后台协商 Brutal：服务端回复后按协商速率发送，未回复或回复 `auto` 时保持 `congestion-controller` 指定的算法（`cubic`、`new_reno`、`bbr`，默认 cubic）。
+- `keep-alive-interval`（毫秒）、`max-datagram-frame-size`（默认 1400）、`alpn`（默认 `h3`）生效。
+- 与 mihomo 的差异：每次拨号和每个 UDP 关联各用一条 QUIC 连接；`zero-rtt`、`cwnd`、`bbr-profile`、`recv-window*`、`disable-mtu-discovery`、`max-open-streams` 只做解析。mihomo 所用的 quic-go 在 QUIC v2 下换密钥时仍用 `quic ku` 标签（RFC 9369 规定为 `quicv2 ku`），这里与之保持一致，否则 v2 连接在约 100 个包后会卡住。
+
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 ShadowQuic 和 Masque，列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 插件方面，Shadowsocks 与 Snell 的 `restls`、Shadowsocks 的 `kcptun` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。

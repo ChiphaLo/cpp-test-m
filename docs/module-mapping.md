@@ -57,6 +57,7 @@
 | mihomo `adapter/outbound/miu.go`、`transport/miu` | `src/proxy/miu.{hpp,cpp}` | PSK 令牌与认证头、设置帧、OPEN/DATA/END/RESET 帧、AnyTLS 格式的填充方案与按记录切分、服务端设置与填充更新、UoT v2；不做通道池，声明 raw=0 |
 | mihomo `adapter/outbound/openvpn.go`、`transport/openvpn` | `src/proxy/openvpn.{hpp,cpp}`、`lzo.{hpp,cpp}`、`netstack.{hpp,cpp}` | 配置校验、可靠控制通道（重传、确认、乱序缓冲）、tls-auth / tls-crypt / tls-crypt-v2、内存 BIO 上的 TLS、key method 2 与 TLS 1.0 PRF、PUSH_REPLY 与密码协商、AEAD 与 CBC+HMAC 数据通道、P_DATA_V1/V2、comp-lzo 分帧与 LZO1X 解压、保活、服务端重协商；不主动发起重协商 |
 | mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
+| mihomo `adapter/outbound/shadowquic.go`、`transport/shadowquic`、metacubex/jls-quic-go | `src/proxy/shadowquic.cpp`、`quic_jls.{hpp,cpp}`、`quic.cpp` | QUIC v1/v2 内的 JLS TLS 1.3 客户端（跳过伪装证书、校验服务端 Finished）、TCP 命令、数据报与单向流两种 UDP、Brutal 扩展协商、quic-go 的 v2 换密钥标签 |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 | mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
@@ -102,4 +103,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 当前仍未实现 ShadowQuic 与 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 已完整实现（见上方 `transport/xhttp` 行，reuse-settings 不做连接池） |
+| mihomo 中其余协议的原生实现 | 当前仍未实现 Masque，见 `src/proxy/pending.cpp`。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 已完整实现（见上方 `transport/xhttp` 行，reuse-settings 不做连接池） |

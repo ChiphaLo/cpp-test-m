@@ -22,8 +22,11 @@ OutboundPtr make_tuic(const Opts&, std::string& err) {
     err = "TUIC requires a build with MIAOSPEED_WITH_QUIC=ON";
     return nullptr;
 }
+OutboundPtr make_shadowquic(const Opts&, std::string& err) {
+    err = "ShadowQuic requires a build with MIAOSPEED_WITH_QUIC=ON";
+    return nullptr;
+}
 #endif
-MS_PENDING(make_shadowquic, "ShadowQuic")
 MS_PENDING(make_masque, "Masque")
 
 }  // namespace ms::proxy
