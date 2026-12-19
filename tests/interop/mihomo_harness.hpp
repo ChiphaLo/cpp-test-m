@@ -84,14 +84,14 @@ inline std::string replace_all(std::string s, const std::string& from, const std
 // Placeholders: {CERT} and {KEY} become file paths.
 class MihomoServer {
 public:
-    explicit MihomoServer(const std::vector<std::string>& listeners, const std::string& extra = {}) {
+    explicit MihomoServer(const std::vector<std::string>& listeners, const std::string& extra = {}, bool debug = false) {
         auto path = (std::filesystem::temp_directory_path() / "ms-interop-XXXXXX").string();
         if (!::mkdtemp(path.data())) throw std::runtime_error("cannot create mihomo test directory");
         dir_ = path;
         std::ofstream(dir_ / "cert.pem") << kCert;
         std::ofstream(dir_ / "key.pem") << kKey;
         std::ostringstream cfg;
-        cfg << "log-level: " << (std::getenv("MIAOSPEED_TEST_DEBUG") ? "debug" : "info")
+        cfg << "log-level: " << ((debug || std::getenv("MIAOSPEED_TEST_DEBUG")) ? "debug" : "info")
             << "\nipv6: false\nallow-lan: false\n" << extra << "\nlisteners:\n";
         for (const auto& l : listeners) {
             std::string e = replace_all(l, "{CERT}", (dir_ / "cert.pem").string());

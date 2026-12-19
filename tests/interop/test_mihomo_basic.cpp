@@ -164,6 +164,137 @@ TEST(MihomoTrustTunnel, Http2Udp) {
               true, 200000});
 }
 
+// Each debug event records the address (including the ephemeral TCP port)
+// on the H2 connection which carried that CONNECT. Unlike echo alone, this
+// observes physical reuse and pool splitting at the real proxy.
+std::vector<std::string> trust_request_peers(const std::string& log) {
+    constexpr std::string_view prefix = "[user] request from 127.0.0.1:";
+    std::vector<std::string> ports;
+    for (std::size_t pos = 0; (pos = log.find(prefix, pos)) != std::string::npos;) {
+        pos += prefix.size();
+        const auto end = log.find_first_not_of("0123456789", pos);
+        ports.push_back(log.substr(pos, end - pos));
+    }
+    return ports;
+}
+
+ms::proxy::OutboundPtr trust_h2_outbound(const std::string& port, const std::string& opts, std::string& err) {
+    return ms::proxy::make_outbound(
+        YAML::Load("{name: t, type: trusttunnel, server: 127.0.0.1, port: " + port +
+                   ", username: user, password: pass, skip-cert-verify: true, udp: true, " + opts + "}"), err);
+}
+
+void trust_ping(ms::net::Stream& s, const std::string& payload) {
+    const auto dl = ms::net::after_ms(3000);
+    s.write_all(payload, dl);
+    std::string result(payload.size(), '\0');
+    s.read_exact(result.data(), result.size(), dl);
+    EXPECT_EQ(result, payload);
+}
+
+TEST(MihomoTrustTunnel, Http2ReuseTcpUdpAndHealthCheck) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = std::to_string(interop::free_port());
+    interop::MihomoServer srv({interop::replace_all(kTrustIn, "{PORT}", port)}, {}, true);
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    std::string err;
+    auto ob = trust_h2_outbound(port, "max-connections: 1, health-check: true", err);
+    ASSERT_TRUE(ob) << err;
+    auto echo = interop::echo_server();
+    try {
+        const auto dl = ms::net::after_ms(3000);
+        auto first = ob->dial("127.0.0.1", echo->port(), dl);
+        auto second = ob->dial("127.0.0.1", echo->port(), dl);
+        first->interrupt();
+        char byte;
+        try {
+            first->read_some(&byte, 1, dl);
+            ADD_FAILURE() << "read did not observe interrupt";
+        } catch (const ms::net::NetError& e) {
+            EXPECT_TRUE(e.timeout()) << e.what();
+        }
+        trust_ping(*first, "first");
+        first->close();
+        try {
+            second->read_some(&byte, 1, ms::net::after_ms(30));
+            ADD_FAILURE() << "read succeeded without response DATA";
+        } catch (const ms::net::NetError& e) {
+            EXPECT_TRUE(e.timeout()) << e.what();
+        }
+        trust_ping(*second, "still open");
+        interop::UdpEcho udp;
+        interop::check_udp_echo(*ob, udp.port());
+
+        const auto check_by = ms::net::after_ms(9500);
+        std::string log;
+        do {
+            log = srv.log_text();
+            if (log.find("request to _check") != std::string::npos) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } while (ms::net::Clock::now() < check_by);
+        ASSERT_NE(log.find("request to _check"), std::string::npos) << log;
+        trust_ping(*second, "after health check");
+        auto again = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(3000));
+        trust_ping(*again, "new CONNECT");
+        const auto peers = trust_request_peers(srv.log_text());
+        ASSERT_GE(peers.size(), 5u) << srv.log_text();
+        for (const auto& peer : peers) EXPECT_EQ(peer, peers.front()) << srv.log_text();
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what() << "\n" << srv.log_text();
+    }
+}
+
+TEST(MihomoTrustTunnel, Http2PoolSpreadsAndReusesLeastActive) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = std::to_string(interop::free_port());
+    interop::MihomoServer srv({interop::replace_all(kTrustIn, "{PORT}", port)}, {}, true);
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    std::string err;
+    auto ob = trust_h2_outbound(port, "max-connections: 2, min-streams: 2, max-streams: 1", err);
+    ASSERT_TRUE(ob) << err;
+    auto echo = interop::echo_server();
+    try {
+        std::vector<ms::net::StreamPtr> streams;
+        for (int i = 0; i < 5; ++i)
+            streams.push_back(ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(3000)));
+        for (std::size_t i = 0; i < streams.size(); ++i) trust_ping(*streams[i], "stream " + std::to_string(i));
+        streams[2]->close();
+        streams[3]->close();
+        auto least = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(3000));
+        trust_ping(*least, "least active");
+        const auto peers = trust_request_peers(srv.log_text());
+        ASSERT_EQ(peers.size(), 6u) << srv.log_text();
+        EXPECT_NE(peers[0], peers[2]);
+        EXPECT_EQ(peers[0], peers[1]);
+        EXPECT_EQ(peers[2], peers[3]);
+        EXPECT_EQ(peers[0], peers[4]);
+        EXPECT_EQ(peers[2], peers[5]);
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what() << "\n" << srv.log_text();
+    }
+}
+
+TEST(MihomoTrustTunnel, Http2ReplacesDeadIdleConnection) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = std::to_string(interop::free_port());
+    const std::vector<std::string> listeners{interop::replace_all(kTrustIn, "{PORT}", port)};
+    auto srv = std::make_unique<interop::MihomoServer>(listeners);
+    ASSERT_TRUE(srv->ready()) << srv->log_text();
+    std::string err;
+    auto ob = trust_h2_outbound(port, "max-connections: 1", err);
+    ASSERT_TRUE(ob) << err;
+    auto echo = interop::echo_server();
+    try {
+        interop::check_tcp_echo(*ob, echo->port(), 256);
+        srv.reset();
+        srv = std::make_unique<interop::MihomoServer>(listeners);
+        ASSERT_TRUE(srv->ready()) << srv->log_text();
+        interop::check_tcp_echo(*ob, echo->port(), 256);
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what() << "\n" << (srv ? srv->log_text() : "");
+    }
+}
+
 #ifdef MIAOSPEED_HAVE_QUIC
 TEST(MihomoTrustTunnel, Http3TcpAndUdp) {
     run_case({"trusttunnel-h3", kTrustIn,

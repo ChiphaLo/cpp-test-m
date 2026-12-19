@@ -9,9 +9,8 @@
 // where addresses are IPv6, or IPv4 in the last four bytes of zeros, and
 // the length counts everything after itself.
 //
-// mihomo pools connections (max-connections, min-streams, max-streams) and
-// can health-check them. Here every dial and UDP association opens a
-// connection of its own, so those options are only read.
+// H2 pools connections (max-connections, min-streams, max-streams) and
+// optionally sends _check. H3 currently uses one connection per association.
 #include "proxy/protocols.hpp"
 
 #include <arpa/inet.h>
@@ -23,6 +22,7 @@
 #include "net/dns.hpp"
 #include "net/url.hpp"
 #include "proxy/transport.hpp"
+#include "proxy/trusttunnel_h2.hpp"
 #ifdef MIAOSPEED_HAVE_QUIC
 #include "proxy/h3_tunnel.hpp"
 #endif
@@ -132,7 +132,8 @@ public:
     Opts opts;
     TlsConfig tls_config;
     std::string username, password;
-    bool udp = false, quic = false;
+    bool udp = false, quic = false, health_check = false;
+    std::unique_ptr<trusttunnel::H2Pool> h2_pool;
 #ifdef MIAOSPEED_HAVE_QUIC
     std::unique_ptr<QuicOptions> quic_options;
 #endif
@@ -156,10 +157,12 @@ private:
             return h3::data_stream(std::move(q), std::move(s));
         }
 #endif
-        StreamPtr conn = dial_server(server, port, dl, opts);
-        conn = tls_handshake(std::move(conn), tls_config, dl);
-        Headers headers = {{"user-agent", user_agent}, {"proxy-authorization", auth()}};
-        return h2_connect_client(std::move(conn), authority, headers, dl);
+        return h2_pool->open(authority, user_agent, dl, [&] {
+            auto conn = tls_handshake(dial_server(server, port, dl, opts), tls_config, dl);
+            // mihomo's TrustTunnel listener can run HTTP/2 directly over
+            // TLS even when no ALPN was negotiated.
+            return std::make_shared<trusttunnel::H2Session>(std::move(conn), runtime_platform(), auth(), health_check);
+        });
     }
 };
 
@@ -179,6 +182,7 @@ OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
     outbound->password = o.str("password");
     outbound->udp = o.boolean("udp");
     outbound->quic = o.boolean("quic");
+    outbound->health_check = o.boolean("health-check");
     try {
         outbound->tls_config = parse_tls(o, outbound->server, "sni");
         outbound->tls_config.enabled = true;  // TrustTunnel is always HTTPS.
@@ -197,6 +201,8 @@ OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
 #else
             fail("TrustTunnel QUIC requires a build with MIAOSPEED_WITH_QUIC=ON");
 #endif
+        } else {
+            outbound->h2_pool = std::make_unique<trusttunnel::H2Pool>(o);
         }
     } catch (const std::exception& e) {
         err = e.what();
