@@ -45,12 +45,12 @@
 | `vendors/clash` | `src/vendors/clash.{hpp,cpp}` | 解析单个 mihomo 节点 |
 | mihomo `adapter/parser.go` | `src/proxy/registry.cpp`、`base.{hpp,cpp}` | 节点类型注册与公共选项 |
 | mihomo `adapter/outbound` | `src/proxy/simple.cpp`、`shadowsocks.cpp` | SOCKS5、HTTP、Trojan、Shadowsocks |
-| mihomo `adapter/outbound/{vmess,vless}.go`、`transport/vless`、sing-vmess `xudp.go` | `src/proxy/v2ray.{hpp,cpp}` | 传输选择、地址、VLESS v0、VMess 单目标 UDP、XUDP |
+| mihomo `adapter/outbound/{vmess,vless}.go`、`transport/vless`、sing-vmess `xudp.go`、`packetaddr` | `src/proxy/v2ray.{hpp,cpp}` | 传输选择、地址、VLESS v0、VMess 单目标 UDP、XUDP 与 packetaddr |
 | mihomo `transport/vless/vision` | `src/proxy/vision.{hpp,cpp}`、`src/net/tls.cpp` | Vision 分帧、内层 TLS 识别、分方向切换直传和交付预读数据 |
 | mihomo `component/tls`、uTLS REALITY | `src/proxy/tls.cpp`、`src/proxy/minitls.cpp` | REALITY X25519 握手、临时证书认证与 TLS 1.3 签名校验 |
-| sing-vmess `client.go`、`protocol.go` | `src/proxy/vmess.cpp` | VMess AEAD 握手、响应认证与分块 |
+| sing-vmess `client.go`、`protocol.go` | `src/proxy/vmess.cpp` | VMess AEAD 握手、响应认证、分块与 global-padding |
 | quic-go、mihomo QUIC 传输 | `src/proxy/quic.{hpp,cpp}`、`src/net/tls_internal.hpp` | ngtcp2、TLS 1.3、单向流、双向流、DATAGRAM、拥塞控制和截止时间 |
-| mihomo `adapter/outbound/hysteria2.go`、sing-quic `hysteria2` | `src/proxy/hysteria2.{hpp,cpp}`、`quic.cpp` | HTTP/3 认证、静态 QPACK、Salamander、TCP、UDP 分片、端口跳跃与速率协商 |
+| mihomo `adapter/outbound/hysteria2.go`、sing-quic `hysteria2` | `src/proxy/hysteria2.{hpp,cpp}`、`quic.cpp` | HTTP/3 认证、静态 QPACK、Salamander 与 Gecko、TCP、UDP 分片、端口跳跃与速率协商 |
 | sing-quic `hysteria2/congestion` | `src/proxy/brutal.{h,c}` | Brutal 的丢包补偿、拥塞窗口与发送调度，使用锁定版 ngtcp2 的内部回调 |
 | mihomo `adapter/outbound/tuic.go`、`transport/tuic/{v4,v5}` | `src/proxy/tuic.{hpp,cpp}` | v4 令牌、v5 TLS exporter、TCP、native / quic UDP 中继与 UoT |
 | mihomo `adapter/outbound/mieru.go`、mieru `pkg/protocol`、`pkg/cipher`、`apis/trafficpattern` | `src/proxy/mieru.{hpp,cpp}` | PBKDF2 时间窗密钥、XChaCha20-Poly1305 隐式与无状态随机数、用户提示、会话与数据段元数据、填充、低熵编码、流量模式推导，TCP 底层与带重传的 UDP 底层，NO_WAIT 握手与 UDP ASSOCIATE 分帧 |

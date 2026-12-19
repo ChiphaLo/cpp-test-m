@@ -73,7 +73,7 @@ VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`rest
 
 | 协议 | 配置 | 开启 `udp: true` 后 |
 | --- | --- | --- |
-| VMess AEAD | `alterId: 0`，`cipher` 可用 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none` 或 `zero` | 默认单目标，每包 1–15000 字节。多目标需配置 `packet-encoding: xudp` 或 `xudp: true` |
+| VMess AEAD | `alterId: 0`，`cipher` 可用 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none` 或 `zero` | 默认单目标，每包 1–15000 字节。多目标可用 XUDP 或 packetaddr |
 | VLESS v0 | `flow` 留空或使用下述 Vision 配置，`encryption` 留空或设为 `none` | 默认使用 XUDP，可在同一连接上切换目标 |
 
 STUN 映射测试需要切换目标地址。VMess 单目标模式下切换会报错，建议为支持 XUDP 的节点显式开启该模式。
@@ -158,7 +158,7 @@ congestion-controller: cubic
 # udp-over-stream-version: 2
 ```
 
-- Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持标准 Salamander、UDP 分片与重组，单个 UDP 载荷上限为 4096 字节。暂不支持 Gecko 和 Realm。
+- Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持 Salamander 和 Gecko（`obfs: gecko`；`obfs-min-packet-size` / `obfs-max-packet-size` 默认 512 / 1200 字节）。转发的 UDP 载荷支持分片与重组，单个载荷上限为 4096 字节。暂不支持 Realm。
 - **Brutal** 使用 `down` 向服务端声明接收速率，`up` 指定上传目标，裸数字以 Mbps 计。认证成功后，若 `up` 大于零且服务端未要求自动探测，客户端按 `up` 与服务端非零接收上限的较小值启用 Brutal。控制器根据 RTT、确认包和丢包调整拥塞窗口及发包间隔，丢包补偿最多增加 25% 的发送速率。未指定上传速率或收到 `auto` 时使用 BBR。
 - **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
 - TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
@@ -289,7 +289,7 @@ ctest --test-dir build --output-on-failure -L interop
 ```
 
 - `tests/interop/test_mihomo_vision.cpp` 在本机启动独立的 VLESS 和 HTTPS 监听进程，验证 Vision + TLS、REALITY、REALITY + gRPC 和 Vision + REALITY 的 TCP、XUDP 与内层 TLS 回显。Vision 用例检查内层 TLS 1.3 的双向直传和 TLS 1.2 的普通转发，REALITY 用例检查错误公钥或 short-id 是否被拒绝。端到端用例另用签名请求检查 Vision + REALITY 的 HTTP 状态码和下载测速结果。
-- `tests/interop/test_mihomo_quic.cpp` 使用回环 UDP 转发器检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
+- `tests/interop/test_mihomo_quic.cpp` 检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander、Gecko 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
 - `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器（Go crypto/tls 服务端）测试 Trojan、VLESS WebSocket、AnyTLS 上的 ECH，以及服务端不持有密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 3.5 自带的 HPKE 校验本项目的 HPKE 实现。
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。

@@ -6,8 +6,10 @@
 #include <openssl/params.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -342,6 +344,86 @@ std::string salamander(std::string_view data, const std::string& password, bool 
     return out;
 }
 
+// Gecko splits QUIC long-header packets and wraps each piece in its own
+// Salamander datagram. Short-header packets use bare Salamander framing.
+class GeckoCodec final : public QuicPacketCodec {
+public:
+    static constexpr unsigned kMaxDatagram = 2048;
+
+    GeckoCodec(std::string key, std::size_t min_size, std::size_t max_size)
+        : key_(std::move(key)), min_(min_size), max_(max_size) {}
+
+    std::vector<std::string> encode(std::string_view pkt) override {
+        if (pkt.empty()) return {};
+        if (!(pkt.front() & 0x80)) return {salamander(pkt, key_, true)};
+        const std::size_t count = 2 + crypto::random_u64() % 7;
+        const auto chunk = pkt.size() / count;
+        const auto id = ++tx_id_;
+        std::vector<std::string> result;
+        result.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto data = pkt.substr(i * chunk, i + 1 == count ? pkt.size() - i * chunk : chunk);
+            const auto size = 8 + kHead + data.size();  // Includes the Salamander salt.
+            const auto lo = std::max(min_, size);
+            const auto pad = lo > max_ ? 0 : lo - size + crypto::random_u64() % (max_ - lo + 1);
+            std::string frame;
+            frame += '\x80';
+            frame += static_cast<char>(id);
+            frame += static_cast<char>((i << 4) | count);
+            put_be16(frame, static_cast<std::uint16_t>(pad));
+            if (pad) frame += crypto::random_bytes(pad);
+            frame += data;
+            result.push_back(salamander(frame, key_, true));
+        }
+        return result;
+    }
+
+    std::string decode(std::string_view datagram, const net::Endpoint& from) override {
+        if (datagram.size() > kMaxDatagram) return {};
+        auto data = salamander(datagram, key_, false);
+        if (data.empty() || !(data.front() & 0x80)) return data;
+        if (data.size() < kHead) return {};
+        const unsigned shape = static_cast<unsigned char>(data[2]);
+        const unsigned index = shape >> 4, count = shape & 15;
+        const std::size_t offset = kHead + be16(data.data() + 3);
+        if (count < 2 || count > 8 || index >= count || offset > data.size()) return {};
+
+        const auto now = net::Clock::now();
+        std::erase_if(partials_, [now](const auto& item) { return item.second.expires <= now; });
+        // The caller has already checked the source IP. Keep current and
+        // previous port-hop mappings separate so wrapped IDs cannot mix.
+        const auto key = std::make_pair(from.port, static_cast<unsigned char>(data[1]));
+        auto it = partials_.find(key);
+        if (it == partials_.end()) {
+            const auto lower = partials_.lower_bound({from.port, 0});
+            const auto upper = partials_.upper_bound({from.port, 255});
+            if (std::distance(lower, upper) >= 8 || partials_.size() >= 64) return {};
+            it = partials_.emplace(key, Partial{now + std::chrono::seconds(8), count, 0, {}}).first;
+        }
+        auto& p = it->second;
+        if (p.count != count || p.parts[index]) return {};
+        p.parts[index] = data.substr(offset);
+        if (++p.received != count) return {};
+        std::string pkt;
+        for (unsigned i = 0; i < count; ++i) pkt += *p.parts[i];
+        partials_.erase(it);
+        return pkt;
+    }
+
+private:
+    static constexpr std::size_t kHead = 5;
+    struct Partial {
+        Deadline expires;
+        unsigned count, received;
+        std::array<std::optional<std::string>, 8> parts;
+    };
+
+    std::string key_;
+    std::size_t min_, max_;
+    std::uint8_t tx_id_ = 0;
+    std::map<std::pair<std::uint16_t, unsigned char>, Partial> partials_;
+};
+
 // mihomo interprets a bare number as Mbps and Hysteria-CC-RX as bytes/s.
 std::uint64_t bandwidth(const std::string& text) {
     if (text.empty()) return 0;
@@ -411,11 +493,22 @@ public:
         quic_.congestion = "bbr";
         const auto obfs = o.str("obfs");
         if (!obfs.empty()) {
-            if (obfs != "salamander") fail("hysteria2: unsupported obfs mode");
             const auto key = o.str("obfs-password");
             if (key.empty()) fail("hysteria2: missing obfs-password");
-            quic_.encode_packet = [key](std::string_view data) { return salamander(data, key, true); };
-            quic_.decode_packet = [key](std::string_view data) { return salamander(data, key, false); };
+            if (obfs == "salamander") {
+                quic_.encode_packet = [key](std::string_view data) { return salamander(data, key, true); };
+                quic_.decode_packet = [key](std::string_view data) { return salamander(data, key, false); };
+            } else if (obfs == "gecko") {
+                auto min = quic_uint_option(o, "obfs-min-packet-size");
+                auto max = quic_uint_option(o, "obfs-max-packet-size");
+                if (!min) min = 512;
+                if (!max) max = 1200;
+                if (min > max || max > GeckoCodec::kMaxDatagram)
+                    fail("hysteria2: gecko: invalid packet size range");
+                quic_.make_packet_codec = [key, min, max] { return std::make_unique<GeckoCodec>(key, min, max); };
+            } else {
+                fail("hysteria2: unsupported obfs mode");
+            }
         }
     }
     std::string type_name() const override { return "Hysteria2"; }

@@ -90,6 +90,7 @@ void run_quic(QuicMode mode) {
 
 TEST(MihomoHysteria2, TcpAndUdp) { run_quic(QuicMode::Hysteria2); }
 TEST(MihomoHysteria2, Salamander) { run_quic(QuicMode::Hysteria2Salamander); }
+TEST(MihomoHysteria2, Gecko) { run_quic(QuicMode::Hysteria2Gecko); }
 TEST(MihomoTuic, V4Native) { run_quic(QuicMode::TuicV4Native); }
 
 // sing-mux wraps any outbound: one h2mux session per dial over a Hysteria2

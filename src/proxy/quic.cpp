@@ -112,7 +112,9 @@ struct Rx {
 
 class Session final : public QuicSession, public std::enable_shared_from_this<Session> {
 public:
-    Session(UdpTarget target, QuicOptions options) : udp_(std::move(target)), options_(std::move(options)) {}
+    Session(UdpTarget target, QuicOptions options)
+        : udp_(std::move(target)), options_(std::move(options)),
+          codec_(options_.make_packet_codec ? options_.make_packet_codec() : nullptr) {}
     ~Session() override {
         close();
         if (ssl_) {
@@ -399,7 +401,10 @@ private:
             udp_.server.port = options_.hopping->pick(previous_port_);
             next_hop_ = net::Clock::now() + options_.hopping->interval();
         }
-        if (options_.encode_packet) {
+        if (codec_) {
+            for (const auto& encoded : codec_->encode({reinterpret_cast<const char*>(out_.data()), len}))
+                udp_.conn->send_to(encoded.data(), encoded.size(), udp_.server, dl);
+        } else if (options_.encode_packet) {
             auto encoded = options_.encode_packet({reinterpret_cast<const char*>(out_.data()), len});
             udp_.conn->send_to(encoded.data(), encoded.size(), udp_.server, dl);
         } else {
@@ -440,7 +445,10 @@ private:
             (from.port == udp_.server.port || (previous_port_ && from.port == previous_port_))) {
             std::string_view pkt(in_.data(), n);
             std::string decoded;
-            if (options_.decode_packet) {
+            if (codec_) {
+                decoded = codec_->decode(pkt, from);
+                pkt = decoded;
+            } else if (options_.decode_packet) {
                 decoded = options_.decode_packet(pkt);
                 pkt = decoded;
             }
@@ -493,6 +501,7 @@ private:
 
     UdpTarget udp_;
     QuicOptions options_;
+    std::unique_ptr<QuicPacketCodec> codec_;
     ngtcp2_path_storage path_{};
     ngtcp2_crypto_conn_ref ref_{};
     ngtcp2_conn* conn_ = nullptr;

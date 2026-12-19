@@ -16,6 +16,15 @@ struct QuicPorts {
     net::Clock::duration interval() const;
 };
 
+// A per-connection UDP codec can split a packet and reassemble fragments.
+// decode is called only for datagrams from the configured QUIC peer.
+class QuicPacketCodec {
+public:
+    virtual ~QuicPacketCodec() = default;
+    virtual std::vector<std::string> encode(std::string_view packet) = 0;
+    virtual std::string decode(std::string_view datagram, const net::Endpoint& from) = 0;
+};
+
 struct QuicOptions {
     explicit QuicOptions(const Opts& o);
     std::vector<std::string> alpn{"h3"};
@@ -27,6 +36,7 @@ struct QuicOptions {
     // 0.34) fragment UDP replies only past this, not past the packet size.
     std::uint64_t max_datagram_frame = 65535;
     std::function<std::string(std::string_view)> encode_packet, decode_packet;
+    std::function<std::unique_ptr<QuicPacketCodec>()> make_packet_codec;
     // ShadowQUIC: authenticate with JLS through the built-in TLS client
     // (quic_jls.hpp) instead of OpenSSL; the server certificate is not
     // checked and the handshake fails unless the server proves the password.

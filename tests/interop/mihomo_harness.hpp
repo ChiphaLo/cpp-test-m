@@ -190,7 +190,8 @@ struct VlessTlsCase {
 };
 
 #ifdef MIAOSPEED_HAVE_QUIC
-enum class QuicMode { Hysteria2, Hysteria2Salamander, TuicV4Native, TuicV4Quic, TuicV5Native, TuicV5Quic };
+enum class QuicMode { Hysteria2, Hysteria2Salamander, Hysteria2Gecko, TuicV4Native, TuicV4Quic, TuicV5Native,
+                      TuicV5Quic };
 
 // Both the direct interoperability tests and the signed request tests
 // use the same single-user server configuration on loopback.
@@ -199,7 +200,8 @@ struct QuicCase {
     std::string listener, proxy;
 
     explicit QuicCase(QuicMode mode) {
-        const bool hy2 = mode == QuicMode::Hysteria2 || mode == QuicMode::Hysteria2Salamander;
+        const bool hy2 = mode == QuicMode::Hysteria2 || mode == QuicMode::Hysteria2Salamander ||
+                         mode == QuicMode::Hysteria2Gecko;
         const std::string type = hy2 ? "hysteria2" : "tuic";
         listener = "{name: in, type: " + type + ", listen: 127.0.0.1, port: " + port +
                    ", certificate: {CERT}, private-key: {KEY}, alpn: [h3]";
@@ -211,6 +213,12 @@ struct QuicCase {
             if (mode == QuicMode::Hysteria2) proxy += ", up: 64 Mbps, down: 100";
             if (mode == QuicMode::Hysteria2Salamander) {
                 const std::string obfs = ", obfs: salamander, obfs-password: local-salamander-key";
+                listener += obfs;
+                proxy += obfs;
+            }
+            if (mode == QuicMode::Hysteria2Gecko) {
+                const std::string obfs = ", obfs: gecko, obfs-password: local-gecko-key, "
+                                         "obfs-min-packet-size: 600, obfs-max-packet-size: 1000";
                 listener += obfs;
                 proxy += obfs;
             }
