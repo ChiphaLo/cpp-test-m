@@ -231,11 +231,21 @@ Masque 按 mihomo 的 `transport/masque` 实现 Cloudflare WARP 的 MASQUE 接�
 
 mihomo 没有 MASQUE 服务端，互通测试用 `tests/interop/masqueserver`：它在 mihomo 所用的 connect-ip-go、quic-go 与 mipstack 上实现了这三种模式，也已用 mihomo 自己的 Masque 客户端验证过。
 
+## kcptun
+
+Shadowsocks 的 `kcptun` 插件按 mihomo 的 `transport/kcptun` 与 kcp-go 实现，Shadowsocks 本身以及 UDP over TCP 都跑在它上面。
+
+- **KCP**：kcp-go 的流模式 ARQ，`mode` 为 `normal`、`fast`（默认）、`fast2`、`fast3` 时与 kcptun 一样覆盖 `nodelay`、`interval`、`resend`、`nc`；`sndwnd`、`rcvwnd`、`mtu`、`acknodelay` 照常生效。
+- **FEC**：`datashard`/`parityshard`（默认 10/3）按 kcp-go 的包头和 klauspost/reedsolomon 的编码矩阵生成校验包，收到的校验包用于恢复丢失的数据包；两项设为负数时不加 FEC 包头。
+- **加密**：`key` 经 PBKDF2 派生，`crypt` 支持 `aes`（默认）、`aes-128`、`aes-192`、`aes-128-gcm`、`salsa20`、`blowfish`、`twofish`、`cast5`、`3des`、`tea`、`xtea`、`xor`、`none`、`null`，与 kcp-go 一样整包 CFB 加密并带 CRC32 校验。Blowfish 与 CAST5 需要 OpenSSL 的 legacy provider。
+- **压缩与复用**：未设 `nocomp` 时外层是 snappy 分帧流（本端以不压缩块发送，能解压对端的压缩块）；其上是 smux（`smuxver` 1 或 2、`framesize`、`streambuf`），并按 `keepalive` 发送保活帧。`ratelimit`（字节每秒）、`dscp`、`sockbuf` 生效。
+- 每次拨号新建一条 KCP 会话、只开一个 smux 流，`conn`、`autoexpire`、`scavengettl`、`smuxbuf` 只解析不起作用，即不像 mihomo 那样在多次拨号间复用会话。
+
 ## 未实现与已知差异
 
 运行时不需要外部 mihomo 进程，mihomo 支持的代理协议均已原生实现。
 
-插件方面，Shadowsocks 与 Snell 的 `restls`、Shadowsocks 的 `kcptun` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
+插件方面，Shadowsocks 与 Snell 的 `restls` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 
 传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。
 
@@ -270,6 +280,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器（Go crypto/tls 服务端）测试 Trojan、VLESS WebSocket、AnyTLS 上的 ECH，以及服务端不持有密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 3.5 自带的 HPKE 校验本项目的 HPKE 实现。
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
+- `tests/interop/test_mihomo_kcptun.cpp` 对 mihomo 带 `kcp-tun` 的 Shadowsocks 监听器测试 kcptun 的默认配置、四种模式、14 种加密、FEC 开关、snappy 开关、smux v2、错误密钥，以及双向丢包时的重传与 FEC 恢复；`tests/unit/test_kcptun.cpp` 用 klauspost/reedsolomon 生成的向量校验 Reed-Solomon 编码。
 - `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。

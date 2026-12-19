@@ -83,7 +83,8 @@ private:
 
 class Smux final : public net::Stream {
 public:
-    Smux(StreamPtr s, int version, Deadline dl) : s_(std::move(s)), ver_(static_cast<char>(version)) {
+    Smux(StreamPtr s, int version, Deadline dl, const SmuxOptions& opt)
+        : s_(std::move(s)), ver_(static_cast<char>(version)), opt_(opt) {
         s_->write_all(frame(0, ""), dl);  // SYN
     }
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
@@ -110,10 +111,12 @@ public:
             if (cmd == 2) {  // PSH
                 in_ = std::move(data);
                 consumed_ += len;
-                if (ver_ == 2 && consumed_ >= kWindow / 2) {
+                // smux v2 announces its window with the first data read,
+                // then after every half window.
+                if (ver_ == 2 && (consumed_ >= opt_.window / 2 || consumed_total_ == 0)) {
                     std::string upd;
                     put_le32(upd, static_cast<std::uint32_t>(consumed_total_ += consumed_));
-                    put_le32(upd, kWindow);
+                    put_le32(upd, opt_.window);
                     consumed_ = 0;
                     s_->write_all(frame(4, upd), dl);
                 }
@@ -132,7 +135,7 @@ public:
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
         const char* p = static_cast<const char*>(buf);
         while (n > 0) {
-            std::size_t k = std::min<std::size_t>(n, 32768);
+            std::size_t k = std::min<std::size_t>(n, std::min<std::size_t>(opt_.max_frame, 65535));
             s_->write_all(frame(2, std::string(p, k)), dl);
             sent_ += k;
             p += k;
@@ -150,7 +153,6 @@ public:
 
 private:
     static constexpr std::uint32_t kSid = 3;  // first client stream
-    static constexpr std::uint32_t kWindow = 65536;
     std::string frame(char cmd, const std::string& data) const {
         std::string f;
         f.push_back(ver_);
@@ -162,19 +164,20 @@ private:
     }
     StreamPtr s_;
     char ver_;
+    SmuxOptions opt_;
     std::string in_;
     std::size_t pos_ = 0;
     bool eof_ = false;
     std::uint64_t consumed_ = 0, consumed_total_ = 0, sent_ = 0;
-    std::uint32_t peer_consumed_ = 0, peer_window_ = kWindow;
+    std::uint32_t peer_consumed_ = 0, peer_window_ = 262144;
 };
 
 }  // namespace
 
 StreamPtr mux_cool_client(StreamPtr s) { return std::make_unique<MuxCool>(std::move(s)); }
 
-StreamPtr smux_client(StreamPtr s, int version, Deadline dl) {
-    return std::make_unique<Smux>(std::move(s), version == 2 ? 2 : 1, dl);
+StreamPtr smux_client(StreamPtr s, int version, Deadline dl, const SmuxOptions& opt) {
+    return std::make_unique<Smux>(std::move(s), version == 2 ? 2 : 1, dl, opt);
 }
 
 }  // namespace ms::proxy

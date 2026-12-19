@@ -544,6 +544,15 @@ KcptunOptions parse_kcptun(const Opts& po) {
     o.nc = static_cast<int>(po.integer("nc", o.nc));
     o.smuxver = static_cast<int>(po.integer("smuxver", o.smuxver));
     o.keepalive = static_cast<int>(po.integer("keepalive", o.keepalive));
+    o.smuxbuf = static_cast<int>(po.integer("smuxbuf", o.smuxbuf));
+    o.framesize = static_cast<int>(po.integer("framesize", o.framesize));
+    o.streambuf = static_cast<int>(po.integer("streambuf", o.streambuf));
+    o.conn = static_cast<int>(po.integer("conn", o.conn));
+    o.autoexpire = static_cast<int>(po.integer("autoexpire", o.autoexpire));
+    o.scavengettl = static_cast<int>(po.integer("scavengettl", o.scavengettl));
+    o.ratelimit = static_cast<int>(po.integer("ratelimit", o.ratelimit));
+    o.dscp = static_cast<int>(po.integer("dscp", o.dscp));
+    o.sockbuf = static_cast<int>(po.integer("sockbuf", o.sockbuf));
     return o;
 }
 
@@ -563,9 +572,6 @@ StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl) {
     t.jls_username = o.username;
     t.jls_password = o.password;
     return minitls_client(std::move(s), t, dl);
-}
-StreamPtr kcptun_dial(const KcptunOptions&, const std::string&, std::uint16_t, const Opts&, Deadline) {
-    fail("kcptun: not implemented yet");
 }
 
 }  // namespace ms::proxy

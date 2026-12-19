@@ -50,9 +50,15 @@ struct KcptunOptions {
     bool nocomp = false, acknodelay = false;
     int nodelay = 0, interval = 50, resend = 0, nc = 0;
     int smuxver = 1, smuxbuf = 4194304, framesize = 8192, streambuf = 2097152, keepalive = 10;
+    int conn = 1, autoexpire = 0, scavengettl = 600, ratelimit = 0, dscp = 0, sockbuf = 4194304;
 };
 KcptunOptions parse_kcptun(const Opts& po);
 StreamPtr kcptun_dial(const KcptunOptions& o, const std::string& server, std::uint16_t port, const Opts& dial,
                       Deadline dl);
+
+namespace detail {  // for tests: kcptun's Reed-Solomon code
+std::vector<std::string> kcptun_rs_encode(int data, int parity, std::vector<std::string> shards);
+bool kcptun_rs_reconstruct(int data, int parity, std::vector<std::string>& shards, const std::vector<bool>& present);
+}  // namespace detail
 
 }  // namespace ms::proxy
