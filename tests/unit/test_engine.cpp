@@ -71,3 +71,49 @@ TEST(Engine, FetchAndNetcatOnHost) {
     ASSERT_TRUE(r.ok()) << r.error;
     EXPECT_EQ(r.value.as_string().value_or(""), "200 OK|200|ok|1,2|a|PONG||true");
 }
+
+TEST(Engine, FetchCookieFieldsAndExpiry) {
+    TestServer srv([](net::Stream& s) {
+        testsupport::read_http_head(s);
+        s.write_all("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                    "Set-Cookie: foo=bar\r\n"
+                    "Set-Cookie: bad name=drop\r\n"
+                    "Set-Cookie: q=\"hi there\"; pAtH=/test; DOMAIN=.example.org; HttpOnly; Secure; "
+                    "Expires=Wed, 21-Oct-2015 07:28:00.1234567891 GMT; SameSite=lax; Partitioned; "
+                    "Max-Age=4294967296; Max-Age=04; v=1\r\n"
+                    "Set-Cookie: foo=new; Expires=never; SameSite=other; Max-Age=-30; Path=\"/ignore\"\r\n\r\n",
+                    net::after_ms(2000));
+    });
+    engine::Vm vm(nullptr, net::Network::Tcp);
+    vm.run(R"(
+        function handler(url) {
+            const c = fetch(url, {useHost: true}).cookies;
+            const e = c[1].Expires, zero = c[0].Expires;
+            return JSON.stringify({
+                c, zero: zero.IsZero(), zeroUnix: zero.Unix(), expired: c[2].Expires.IsZero(),
+                goString: e.String(), str: String(e), unix: e.Unix(), ms: e.UnixMilli(),
+                micros: e.UnixMicro(), nanos: e.Nanosecond(), date: e instanceof Date,
+                unparsedArray: Array.isArray(c[0].Unparsed)
+            });
+        }
+    )");
+    auto r = vm.call("handler", {engine::Arg::json("\"http://127.0.0.1:" + std::to_string(srv.port()) + "/\"")});
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.value.as_string().value_or(""),
+              R"({"c":[{"Name":"foo","Value":"bar","Quoted":false,"Path":"","Domain":"","Expires":"0001-01-01T00:00:00Z",)"
+              R"("RawExpires":"","MaxAge":0,"Secure":false,"HttpOnly":false,"SameSite":0,"Partitioned":false,)"
+              R"("Raw":"foo=bar","Unparsed":[]},)"
+              R"({"Name":"q","Value":"hi there","Quoted":true,"Path":"/test","Domain":".example.org",)"
+              R"("Expires":"2015-10-21T07:28:00.123456789Z","RawExpires":"Wed, 21-Oct-2015 07:28:00.1234567891 GMT",)"
+              R"("MaxAge":4294967296,"Secure":true,"HttpOnly":true,"SameSite":2,"Partitioned":true,)"
+              R"("Raw":"q=\"hi there\"; pAtH=/test; DOMAIN=.example.org; HttpOnly; Secure; )"
+              R"(Expires=Wed, 21-Oct-2015 07:28:00.1234567891 GMT; SameSite=lax; Partitioned; Max-Age=4294967296; )"
+              R"(Max-Age=04; v=1","Unparsed":["Max-Age=04","v=1"]},)"
+              R"({"Name":"foo","Value":"new","Quoted":false,"Path":"","Domain":"","Expires":"0001-01-01T00:00:00Z",)"
+              R"("RawExpires":"never","MaxAge":-1,"Secure":false,"HttpOnly":false,"SameSite":1,"Partitioned":false,)"
+              R"("Raw":"foo=new; Expires=never; SameSite=other; Max-Age=-30; Path=\"/ignore\"",)"
+              R"("Unparsed":["Expires=never","Path=\"/ignore\""]}],"zero":true,"zeroUnix":-62135596800,"expired":true,)"
+              R"("goString":"2015-10-21 07:28:00.123456789 +0000 UTC","str":"2015-10-21 07:28:00.123456789 +0000 UTC",)"
+              R"("unix":1445412480,"ms":1445412480123,"micros":1445412480123456,"nanos":123456789,"date":false,)"
+              R"("unparsedArray":true})");
+}

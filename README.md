@@ -269,7 +269,7 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 - `-mtls` 在没有嵌入证书、也没有 `-serverpublickey` 时，运行时生成一张自签名证书并给出警告（Go 版需要编译时嵌入）。
 - Local vendor 额外支持 UDP（上游不支持），因此本地 `UDP_TYPE` 能得到结果。
 - `DownloadDuration <= 0` 时安全地返回空结果，而 Go 版会 panic。
-- `fetch` 返回的 cookie 中 `Expires` 为 `null`、`SameSite` 为 0、`Unparsed` 为 `null`。
+- `fetch` 按上游解析 `Set-Cookie`，包括 `SameSite`、`Quoted`、`Partitioned` 和 `Unparsed`。`Expires` 序列化为上游同格式的时间字符串，未设值时为 `0001-01-01T00:00:00Z`；脚本中它不是 JS Date，仅提供 `String`、`IsZero`、`Unix` 等常用方法，不完整模拟 Go `time.Time`。非标准时区缩写不查询本机时区。
 - 宏的执行顺序固定（Go 遍历 map 时顺序随机）。
 - 测速下载不发送 `Accept-Encoding: gzip`；ping 的耗时按首字节计算。
 - WebSocket 101 响应带有 `Server: Boost.Beast` 头（gorilla 不带），客户端不检查此头。

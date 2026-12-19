@@ -186,6 +186,33 @@ void set_str(JSContext* ctx, JSValue obj, const char* k, const std::string& v) {
     JS_SetPropertyStr(ctx, obj, k, JS_NewStringLen(ctx, v.data(), v.size()));
 }
 
+JSValue expiry_method(JSContext* ctx, JSValueConst, int, JSValueConst*, int, JSValueConst* data) {
+    return JS_DupValue(ctx, data[0]);
+}
+
+JSValue cookie_expiry(JSContext* ctx, const net::CookieExpiry& expiry) {
+    // Goja exposes a time.Time rather than a JS Date and invokes its JSON
+    // marshaler for serialization. Keep the nanosecond precision and its
+    // zero value; expose a small subset of the Go methods for inspection.
+    JSValue obj = JS_NewObject(ctx);
+    auto method = [ctx, obj](const char* name, JSValue value, bool enumerable = true) {
+        JS_DefinePropertyValueStr(ctx, obj, name, JS_NewCFunctionData(ctx, expiry_method, 0, 0, 1, &value),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | (enumerable ? JS_PROP_ENUMERABLE : 0));
+        JS_FreeValue(ctx, value);
+    };
+    const std::string human = expiry.to_string();
+    const std::string json = expiry.rfc3339();
+    method("IsZero", JS_NewBool(ctx, expiry.is_zero()));
+    method("Nanosecond", JS_NewInt32(ctx, expiry.nanosecond));
+    method("String", JS_NewStringLen(ctx, human.data(), human.size()));
+    method("Unix", JS_NewInt64(ctx, expiry.unix_seconds));
+    method("UnixMicro", JS_NewInt64(ctx, expiry.unix_seconds * 1000000 + expiry.nanosecond / 1000));
+    method("UnixMilli", JS_NewInt64(ctx, expiry.unix_seconds * 1000 + expiry.nanosecond / 1000000));
+    method("toString", JS_NewStringLen(ctx, human.data(), human.size()), false);
+    method("toJSON", JS_NewStringLen(ctx, json.data(), json.size()), false);
+    return obj;
+}
+
 std::map<std::string, std::string> string_map(JSContext* ctx, JSValueConst v) {
     std::map<std::string, std::string> out;
     if (!plain_object(ctx, v)) return out;
@@ -250,16 +277,22 @@ JSValue js_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
         JSValue o = JS_NewObject(ctx);
         set_str(ctx, o, "Name", c.name);
         set_str(ctx, o, "Value", c.value);
+        JS_SetPropertyStr(ctx, o, "Quoted", JS_NewBool(ctx, c.quoted));
         set_str(ctx, o, "Path", c.path);
         set_str(ctx, o, "Domain", c.domain);
-        JS_SetPropertyStr(ctx, o, "Expires", JS_NULL);
+        JS_SetPropertyStr(ctx, o, "Expires", cookie_expiry(ctx, c.expires));
         set_str(ctx, o, "RawExpires", c.raw_expires);
-        JS_SetPropertyStr(ctx, o, "MaxAge", JS_NewInt32(ctx, c.max_age));
+        JS_SetPropertyStr(ctx, o, "MaxAge", JS_NewInt64(ctx, c.max_age));
         JS_SetPropertyStr(ctx, o, "Secure", JS_NewBool(ctx, c.secure));
         JS_SetPropertyStr(ctx, o, "HttpOnly", JS_NewBool(ctx, c.http_only));
-        JS_SetPropertyStr(ctx, o, "SameSite", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "SameSite", JS_NewInt32(ctx, c.same_site));
+        JS_SetPropertyStr(ctx, o, "Partitioned", JS_NewBool(ctx, c.partitioned));
         set_str(ctx, o, "Raw", c.raw);
-        JS_SetPropertyStr(ctx, o, "Unparsed", JS_NULL);
+        JSValue unparsed = JS_NewArray(ctx);
+        uint32_t ui = 0;
+        for (const auto& s : c.unparsed)
+            JS_SetPropertyUint32(ctx, unparsed, ui++, JS_NewStringLen(ctx, s.data(), s.size()));
+        JS_SetPropertyStr(ctx, o, "Unparsed", unparsed);
         JS_SetPropertyUint32(ctx, jcookies, ci++, o);
     }
     JS_SetPropertyStr(ctx, ret, "cookies", jcookies);

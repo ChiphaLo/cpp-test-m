@@ -1,6 +1,7 @@
 // HTTP/1.1 client over arbitrary dialers (vendors.RequestUnsafe & co).
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -32,10 +33,23 @@ struct HttpRequest {
     std::string sni;  // TLS ServerName override
 };
 
+struct CookieExpiry {
+    static constexpr std::int64_t zero_unix_seconds = -62135596800LL;  // 0001-01-01 00:00:00 UTC
+    std::int64_t unix_seconds = zero_unix_seconds;
+    int nanosecond = 0;
+
+    bool is_zero() const { return unix_seconds == zero_unix_seconds && nanosecond == 0; }
+    std::string rfc3339() const;
+    std::string to_string() const;
+};
+
 struct Cookie {
     std::string name, value, path, domain, raw_expires, raw;
-    int max_age = 0;
-    bool secure = false, http_only = false;
+    CookieExpiry expires;
+    std::intptr_t max_age = 0;  // Go's native-sized int
+    int same_site = 0;        // 0 = absent; 1 = default; 2 = lax; 3 = strict; 4 = none
+    bool quoted = false, secure = false, http_only = false, partitioned = false;
+    std::vector<std::string> unparsed;
 };
 
 struct HttpResponse {

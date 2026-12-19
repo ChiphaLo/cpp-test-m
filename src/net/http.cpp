@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "net/tls.hpp"
 
@@ -13,9 +16,10 @@ namespace ms::net {
 
 namespace {
 
-bool iequals(const std::string& a, const std::string& b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+bool iequals(std::string_view a, std::string_view b) {
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [lower](char x, char y) {
+               return lower(x) == lower(y);
            });
 }
 
@@ -26,7 +30,153 @@ std::string trim(std::string s) {
     return s.substr(b, e - b + 1);
 }
 
+std::string_view trim_cookie(std::string_view s) {
+    auto begin = s.find_first_not_of(" \t\r\n");
+    if (begin == std::string_view::npos) return {};
+    return s.substr(begin, s.find_last_not_of(" \t\r\n") - begin + 1);
+}
+
+bool valid_cookie_name(std::string_view s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               std::string_view("!#$%&'*+-.^`_|~").find(c) != std::string_view::npos;
+    });
+}
+
+bool valid_cookie_value(std::string_view s) {
+    return std::all_of(s.begin(), s.end(), [](unsigned char c) {
+        return c >= 0x20 && c < 0x7f && c != '"' && c != ';' && c != '\\';
+    });
+}
+
+constexpr bool digit(char c) { return c >= '0' && c <= '9'; }
+
+std::optional<std::intptr_t> cookie_max_age(std::string_view val) {
+    if (val.empty()) return {};
+    const bool leading_zero = val.front() == '0';
+    if (val.front() == '+') {
+        val.remove_prefix(1);  // std::from_chars only accepts a minus sign
+        if (val.empty() || !digit(val.front())) return {};
+    }
+    std::intptr_t age = 0;
+    const auto end = val.data() + val.size();
+    auto result = std::from_chars(val.data(), end, age);
+    if (result.ec != std::errc{} || result.ptr != end || (age != 0 && leading_zero)) return {};
+    return age > 0 ? age : -1;
+}
+
+// The MST element of the two Go layouts accepts zone abbreviations. GMT and
+// UTC are the HTTP forms; other valid abbreviations use UTC wall time here
+// (like Go with an unknown zone), independent of the machine's local zone.
+bool valid_cookie_zone(std::string_view zone) {
+    if (zone == "GMT" || zone == "UTC") return true;
+    if (zone.starts_with("UTC")) return false;
+    const bool gmt = zone.starts_with("GMT");
+    if (gmt) zone.remove_prefix(3);
+    if (zone.size() >= (gmt ? 2u : 3u) && (zone.front() == '+' || zone.front() == '-')) {
+        int hours = 0;
+        for (char c : zone.substr(1)) {
+            if (!digit(c)) return false;
+            hours = hours * 10 + c - '0';
+            if (hours > 23) return false;
+        }
+        return true;
+    }
+    if (gmt) return false;
+    if (zone == "ChST" || zone == "MeST" || zone == "WITA") return true;
+    return (zone.size() == 3 || ((zone.size() == 4 || zone.size() == 5) && zone.back() == 'T')) &&
+           std::all_of(zone.begin(), zone.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+}
+
+std::optional<CookieExpiry> parse_cookie_expiry(std::string_view s) {
+    using namespace std::chrono;
+    // Match "Mon, 02 Jan 2006 15:04:05 MST" and the legacy 02-Jan-2006
+    // variant. Weekday is validated but deliberately not checked against the
+    // date. Use a calendar rather than locale-dependent date parsing.
+    auto literal = [&s](char c) {
+        if (s.empty() || s.front() != c) return false;
+        s.remove_prefix(1);
+        if (c == ' ') s.remove_prefix(std::min(s.find_first_not_of(' '), s.size()));
+        return true;
+    };
+    auto number = [&s](int width) {
+        int n = 0;
+        while (width-- > 0) {
+            if (s.empty() || !digit(s.front())) return -1;
+            n = n * 10 + s.front() - '0';
+            s.remove_prefix(1);
+        }
+        return n;
+    };
+    auto name = [&s](const auto& names) {
+        if (s.size() < 3) return 0;
+        int i = 0;
+        const auto prefix = s.substr(0, 3);
+        for (const char* n : names) {
+            ++i;
+            if (!iequals(prefix, n)) continue;
+            s.remove_prefix(3);
+            return i;
+        }
+        return 0;
+    };
+
+    static constexpr const char* weekdays[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    static constexpr const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (!name(weekdays) || !literal(',') || !literal(' ')) return {};
+    const int d = number(2);
+    const char sep = s.starts_with('-') ? '-' : ' ';
+    if (d < 0 || !literal(sep)) return {};
+    const int m = name(months);
+    if (!m || !literal(sep)) return {};
+    const int y = number(4);
+    if (y < 0 || !literal(' ')) return {};
+    const int h = number(s.size() > 1 && digit(s[1]) ? 2 : 1);
+    if (h < 0 || h > 23 || !literal(':')) return {};
+    const int min = number(2);
+    if (min < 0 || min > 59 || !literal(':')) return {};
+    const int sec = number(2);
+    if (sec < 0 || sec > 59) return {};
+    int ns = 0;
+    if (s.starts_with('.') || s.starts_with(',')) {
+        s.remove_prefix(1);
+        const auto len = std::min(s.find_first_not_of("0123456789"), s.size());
+        if (len == 0) return {};
+        const auto digits = std::min<std::size_t>(9, len);
+        for (std::size_t i = 0; i < 9; ++i) ns = ns * 10 + (i < digits ? s[i] - '0' : 0);
+        s.remove_prefix(len);
+    }
+    if (!literal(' ') || !valid_cookie_zone(s)) return {};
+    const auto date = year(y) / m / d;
+    if (!date.ok()) return {};
+    const auto t = sys_days(date) + hours(h) + minutes(min) + seconds(sec);
+    return CookieExpiry{t.time_since_epoch().count(), ns};
+}
+
+std::string format_cookie_expiry(const CookieExpiry& t, char separator) {
+    using namespace std::chrono;
+    const auto time = sys_seconds(seconds(t.unix_seconds));
+    const auto day = floor<days>(time);
+    const year_month_day date(day);
+    const hh_mm_ss clock(time - day);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%04d-%02u-%02u%c%02d:%02d:%02d", int(date.year()), unsigned(date.month()),
+                  unsigned(date.day()), separator, int(clock.hours().count()), int(clock.minutes().count()),
+                  int(clock.seconds().count()));
+    std::string out(buf);
+    if (t.nanosecond != 0) {
+        std::snprintf(buf, sizeof buf, ".%09d", t.nanosecond);
+        out += buf;
+        out.erase(out.find_last_not_of('0') + 1);
+    }
+    return out;
+}
+
 }  // namespace
+
+std::string CookieExpiry::rfc3339() const { return format_cookie_expiry(*this, 'T') + 'Z'; }
+std::string CookieExpiry::to_string() const { return format_cookie_expiry(*this, ' ') + " +0000 UTC"; }
 
 std::string canonical_header_key(const std::string& k) {
     std::string out = k;
@@ -62,43 +212,68 @@ std::vector<std::string> HttpResponse::header_values(const std::string& name) co
 }
 
 std::vector<Cookie> HttpResponse::cookies() const {
+    const auto lines = header_values("Set-Cookie");
+    // net/http drops the whole slice when the default response-cookie limit
+    // is exceeded, counting even lines that would otherwise be malformed.
+    if (lines.size() > 3000) return {};
     std::vector<Cookie> out;
-    for (const auto& line : header_values("Set-Cookie")) {
+    for (const auto& line : lines) {
+        std::string_view rest = trim_cookie(line);
+        auto next = [&rest]() {
+            const auto semi = rest.find(';');
+            const auto part = trim_cookie(rest.substr(0, semi));
+            rest = semi == std::string_view::npos ? std::string_view{} : rest.substr(semi + 1);
+            return part;
+        };
+        const auto first = next();
+        const auto eq = first.find('=');
+        if (eq == std::string_view::npos) continue;
+        const auto name = trim_cookie(first.substr(0, eq));
+        if (!valid_cookie_name(name)) continue;
+        auto value = first.substr(eq + 1);
         Cookie c;
+        c.quoted = value.size() >= 2 && value.front() == '"' && value.back() == '"';
+        if (c.quoted) value = value.substr(1, value.size() - 2);
+        if (!valid_cookie_value(value)) continue;
+        c.name = name;
+        c.value = value;
         c.raw = line;
-        std::size_t start = 0;
-        bool first = true;
-        while (start <= line.size()) {
-            auto semi = line.find(';', start);
-            std::string part = trim(line.substr(start, semi == std::string::npos ? std::string::npos : semi - start));
-            auto eq = part.find('=');
-            std::string key = trim(part.substr(0, eq));
-            std::string val = eq == std::string::npos ? "" : trim(part.substr(eq + 1));
-            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
-            if (first) {
-                if (eq == std::string::npos || key.empty()) break;
-                c.name = key;
-                c.value = val;
-                first = false;
-            } else if (iequals(key, "path")) {
-                c.path = val;
-            } else if (iequals(key, "domain")) {
-                c.domain = val;
-            } else if (iequals(key, "expires")) {
-                c.raw_expires = val;
-            } else if (iequals(key, "max-age")) {
-                int v = 0;
-                std::from_chars(val.data(), val.data() + val.size(), v);
-                c.max_age = v <= 0 ? -1 : v;
+        while (!rest.empty()) {
+            const auto part = next();
+            if (part.empty()) continue;
+            const auto split = part.find('=');
+            const auto key = part.substr(0, split);
+            const auto val = split == std::string_view::npos ? std::string_view{} : part.substr(split + 1);
+            if (!std::all_of(key.begin(), key.end(), [](unsigned char b) { return b >= 0x20 && b < 0x7f; })) continue;
+            if (!valid_cookie_value(val)) {
+                c.unparsed.emplace_back(part);
+                continue;
+            }
+            if (iequals(key, "samesite")) {
+                c.same_site = iequals(val, "lax") ? 2 : iequals(val, "strict") ? 3 : iequals(val, "none") ? 4 : 1;
             } else if (iequals(key, "secure")) {
                 c.secure = true;
             } else if (iequals(key, "httponly")) {
                 c.http_only = true;
+            } else if (iequals(key, "partitioned")) {
+                c.partitioned = true;
+            } else if (iequals(key, "path")) {
+                c.path = val;
+            } else if (iequals(key, "domain")) {
+                c.domain = val;
+            } else if (iequals(key, "max-age")) {
+                if (const auto age = cookie_max_age(val)) c.max_age = *age;
+                else c.unparsed.emplace_back(part);
+            } else if (iequals(key, "expires")) {
+                c.raw_expires = val;
+                const auto expires = parse_cookie_expiry(val);
+                c.expires = expires.value_or(CookieExpiry{});
+                if (!expires) c.unparsed.emplace_back(part);
+            } else {
+                c.unparsed.emplace_back(part);
             }
-            if (semi == std::string::npos) break;
-            start = semi + 1;
         }
-        if (!c.name.empty()) out.push_back(std::move(c));
+        out.push_back(std::move(c));
     }
     return out;
 }
