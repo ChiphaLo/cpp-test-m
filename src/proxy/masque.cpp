@@ -33,6 +33,7 @@
 #include "net/dns.hpp"
 #include "net/tls.hpp"
 #include "proxy/encoding.hpp"
+#include "proxy/h3_tunnel.hpp"
 #include "proxy/netstack.hpp"
 #include "proxy/protocols.hpp"
 #include "proxy/quic.hpp"
@@ -45,7 +46,9 @@ namespace {
 constexpr const char* kConnectSni = "consumer-masque.cloudflareclient.com";
 constexpr const char* kL4ConnectSni = "consumer-masque-proxy.cloudflareclient.com";
 constexpr const char* kConnectUri = "https://cloudflareaccess.com";
-constexpr std::uint64_t kFrameData = 0x0, kFrameHeaders = 0x1, kFrameSettings = 0x4;
+using h3::kFrameData;
+using h3::kFrameHeaders;
+using h3::kFrameSettings;
 constexpr std::uint64_t kSettingDatagram = 0x33, kSettingDatagramDraft00 = 0x276;
 constexpr std::uint64_t kCapsuleDatagram = 0x0, kCapsuleRouteAdvertisement = 0x3;
 constexpr std::size_t kQueueLimit = 4096;
@@ -262,75 +265,6 @@ private:
 
 // ------------------------------------------------------------ HTTP/3
 
-void put_qpack_prefix(std::string& out, unsigned tag, unsigned bits, std::size_t n) {
-    const std::size_t mask = (std::size_t{1} << bits) - 1;
-    if (n < mask) {
-        out += static_cast<char>(tag | n);
-        return;
-    }
-    out += static_cast<char>(tag | mask);
-    n -= mask;
-    while (n >= 128) {
-        out += static_cast<char>(0x80 | (n & 0x7f));
-        n >>= 7;
-    }
-    out += static_cast<char>(n);
-}
-
-// A plain CONNECT (no :scheme or :path), literal names, no Huffman.
-std::string plain_connect_headers(const std::string& authority) {
-    std::string out("\x00\x00", 2);
-    for (const auto& [name, value] : {std::pair<std::string, std::string>{":method", "CONNECT"},
-                                      std::pair<std::string, std::string>{":authority", authority}}) {
-        put_qpack_prefix(out, 0x20, 3, name.size());
-        out += name;
-        put_qpack_prefix(out, 0x00, 7, value.size());
-        out += value;
-    }
-    return out;
-}
-
-std::string h3_frame(std::uint64_t type, std::string_view payload) {
-    std::string out;
-    put_quic_varint(out, type);
-    put_quic_varint(out, payload.size());
-    out += payload;
-    return out;
-}
-
-std::uint64_t read_varint(net::Stream& s, Deadline dl, bool& eof) {
-    unsigned char first;
-    if (!s.read_some(&first, 1, dl)) {
-        eof = true;
-        return 0;
-    }
-    std::uint64_t v = first & 0x3f;
-    for (std::size_t i = 1; i < (std::size_t{1} << (first >> 6)); ++i) {
-        unsigned char b;
-        s.read_exact(&b, 1, dl);
-        v = v << 8 | b;
-    }
-    return v;
-}
-
-// Reads frames up to the final response HEADERS and returns its :status.
-int read_response_status(net::Stream& s, Deadline dl) {
-    for (;;) {
-        bool eof = false;
-        const auto type = read_varint(s, dl, eof);
-        if (eof) fail("failed to read response: stream closed");
-        const auto len = read_varint(s, dl, eof);
-        if (eof || len > (1u << 20)) fail("failed to read response: invalid frame");
-        std::string payload(static_cast<std::size_t>(len), '\0');
-        if (len) s.read_exact(payload.data(), payload.size(), dl);
-        if (type == kFrameData) fail("failed to read response: DATA before HEADERS");
-        if (type != kFrameHeaders) continue;
-        const int status = xhttp::h3::decode_status(payload);
-        if (status == 0) fail("failed to read response: missing :status");
-        if (status >= 200) return status;
-    }
-}
-
 struct H3Settings {
     bool seen = false, datagrams = false;
 };
@@ -376,16 +310,6 @@ H3Settings wait_settings(QuicSession& q, Deadline dl, std::vector<StreamPtr>& ke
     return result;
 }
 
-void open_h3_control(QuicSession& q, Deadline dl) {
-    // SETTINGS_H3_DATAGRAM, and the deprecated draft-00 codepoint that the
-    // official client still sends.
-    std::string settings;
-    for (const auto id : {kSettingDatagram, kSettingDatagramDraft00}) {
-        put_quic_varint(settings, id);
-        put_quic_varint(settings, 1);
-    }
-    q.write_uni(q.open_uni(dl), std::string(1, '\0') + h3_frame(kFrameSettings, settings), false, dl);
-}
 
 class H3Carrier final : public Carrier {
 public:
@@ -474,52 +398,6 @@ private:
     std::vector<StreamPtr> keep_;
     std::uint64_t quarter_ = 0;
     std::string prefix_;
-};
-
-// The client's view of an HTTP/3 request stream after CONNECT: DATA frames.
-class H3DataStream final : public net::Stream {
-public:
-    H3DataStream(QuicPtr q, StreamPtr s) : q_(std::move(q)), s_(std::move(s)) {}
-    std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
-        if (!n) return 0;
-        while (left_ == 0) {
-            bool eof = false;
-            const auto type = read_varint(*s_, dl, eof);
-            if (eof) return 0;
-            const auto len = read_varint(*s_, dl, eof);
-            if (eof) fail("masque: truncated HTTP/3 frame");
-            if (type == kFrameData) {
-                left_ = len;
-                continue;
-            }
-            for (std::uint64_t skip = len; skip;) {  // trailers, unknown frames
-                char chunk[4096];
-                const auto k = s_->read_some(chunk, static_cast<std::size_t>(std::min<std::uint64_t>(skip, sizeof chunk)), dl);
-                if (!k) fail("masque: truncated HTTP/3 frame");
-                skip -= k;
-            }
-        }
-        const auto k = s_->read_some(buf, static_cast<std::size_t>(std::min<std::uint64_t>(n, left_)), dl);
-        if (!k) fail("masque: truncated HTTP/3 DATA frame");
-        left_ -= k;
-        return k;
-    }
-    void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        if (!n) return;
-        s_->write_all(h3_frame(kFrameData, {static_cast<const char*>(buf), n}), dl);
-    }
-    void close() override {
-        if (!q_) return;
-        q_->close();
-        s_->close();
-        q_.reset();
-    }
-    std::string remote_address() const override { return s_->remote_address(); }
-
-private:
-    QuicPtr q_;
-    StreamPtr s_;
-    std::uint64_t left_ = 0;
 };
 
 // ------------------------------------------------------------ HTTP/2
@@ -787,7 +665,9 @@ private:
 
     std::unique_ptr<Carrier> connect_h3(Deadline dl) {
         auto q = quic_connect(quic_opts_, *quic_, dl);
-        open_h3_control(*q, dl);
+        // SETTINGS_H3_DATAGRAM, and the deprecated draft-00 codepoint that
+        // the official client still sends.
+        h3::open_control(*q, {{kSettingDatagram, 1}, {kSettingDatagramDraft00, 1}}, dl);
         std::vector<StreamPtr> keep;
         const auto settings = wait_settings(*q, dl, keep);
         if (!settings.datagrams)
@@ -798,8 +678,8 @@ private:
         head.path = cfg_.path;
         head.headers = {{":protocol", "cf-connect-ip"}, {"capsule-protocol", "?1"}};
         auto request = q->open_bidi(dl);
-        request->write_all(h3_frame(kFrameHeaders, xhttp::h3::encode_headers(head)), dl);
-        const int status = read_response_status(*request, dl);
+        request->write_all(h3::frame(kFrameHeaders, xhttp::h3::encode_headers(head)), dl);
+        const int status = h3::read_status(*request, dl);
         if (status < 200 || status > 299)
             fail("failed to dial connect-ip: connect-ip: server responded with " + std::to_string(status));
         // AdvertiseRoute: everything, for both families (any protocol).
@@ -812,7 +692,7 @@ private:
         ranges.append(16, '\0');
         ranges.append(16, '\xff');
         ranges += '\0';
-        request->write_all(h3_frame(kFrameData, capsule(kCapsuleRouteAdvertisement, ranges)), dl);
+        request->write_all(h3::frame(kFrameData, capsule(kCapsuleRouteAdvertisement, ranges)), dl);
         if (status != 200) fail("failed to dial connect-ip: " + std::to_string(status));
         return std::make_unique<H3Carrier>(std::move(q), std::move(request), std::move(keep));
     }
@@ -854,12 +734,12 @@ private:
         const auto address = ip.find(':') != std::string::npos ? "[" + ip + "]:" + std::to_string(p)
                                                                 : ip + ":" + std::to_string(p);
         auto q = quic_connect(quic_opts_, *quic_, handshake_deadline(dl));
-        q->write_uni(q->open_uni(dl), std::string(1, '\0') + h3_frame(kFrameSettings, {}), false, dl);
+        h3::open_control(*q, {}, dl);
         auto s = q->open_bidi(dl);
-        s->write_all(h3_frame(kFrameHeaders, plain_connect_headers(address)), dl);
-        const int status = read_response_status(*s, dl);
+        s->write_all(h3::frame(kFrameHeaders, h3::literal_headers({{":method", "CONNECT"}, {":authority", address}})), dl);
+        const int status = h3::read_status(*s, dl);
         if (status < 200 || status > 299) fail("CONNECT rejected with status " + std::to_string(status));
-        return std::make_unique<H3DataStream>(std::move(q), std::move(s));
+        return h3::data_stream(std::move(q), std::move(s));
     }
 
     Opts opts_, quic_opts_;

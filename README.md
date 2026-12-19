@@ -66,7 +66,7 @@ ctest --test-dir build --output-on-failure
 `httpupgrade` 使用 HTTP/1.1 Upgrade 建立不带 WebSocket 分帧的双向字节流；可通过 `httpupgrade-opts.host`、`path` 和 `headers` 配置请求。
 `xhttp` 由 `src/proxy/xhttp.cpp` 实现，支持 `stream-one`、`stream-up`、`packet-up` 和 `auto`，HTTP 版本随 `alpn` 选择：默认 HTTP/2（TLS 或明文 h2c，上下行请求共用一条连接的多个流），`[http/1.1]` 为 HTTP/1.1（keep-alive 连接池），`[h3]` 为 HTTP/3（需 TLS，同一 QUIC 连接上多个请求，QPACK 只用静态表）。请求伪装与 mihomo 一致：浏览器默认头、Referer 或 obfs padding（header / query / cookie，`repeat-x` 与按 HPACK Huffman 长度调整的 `tokenish`），session / seq 的 path / query / header / cookie 位置，上行数据的 body / header / cookie 位置与分块，`session-table`、`session-length`、自定义上行方法，以及 `download-settings`（下行可用不同服务器、端口、TLS 与 HTTP 版本）。`reuse-settings` 会按 mihomo 规则校验，但不做跨拨号的连接池，每次拨号使用新连接。
 GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
-TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 基础模式；当前不支持 UDP/ICMP、QUIC 或连接池/健康检查。
+TrustTunnel 按 mihomo 实现：默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道按 mihomo 的分帧传输。每次拨号和每个 UDP 关联单独建立连接，`max-connections`、`min-streams`、`max-streams` 与 `health-check` 只做解析；mihomo 出站本身也不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
 
 | 协议 | 配置 | 开启 `udp: true` 后 |

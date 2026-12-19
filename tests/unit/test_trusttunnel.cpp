@@ -20,24 +20,28 @@ password: secret
     EXPECT_FALSE(outbound->supports_udp());
 }
 
-TEST(TrustTunnel, RejectsUnsupportedModesAndAlpn) {
+TEST(TrustTunnel, OptionsMatchMihomo) {
     auto node = YAML::Load("{name: t, type: trusttunnel, server: relay.example, port: 443}");
     std::string err;
+    node["udp"] = true;
+    node["max-connections"] = 4;
+    node["health-check"] = true;
+    auto ob = ms::proxy::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    EXPECT_TRUE(ob->supports_udp());
+
+    node["alpn"] = YAML::Load("[http/1.1]");
+    EXPECT_FALSE(ms::proxy::make_outbound(node, err));
+    EXPECT_EQ(err, "require alpn h2");
+
+    node["alpn"] = YAML::Load("[h2]");
     node["quic"] = true;
     EXPECT_FALSE(ms::proxy::make_outbound(node, err));
-    EXPECT_NE(err.find("QUIC"), std::string::npos);
-
-    node.remove("quic");
-    node["udp"] = true;
-    err.clear();
-    EXPECT_FALSE(ms::proxy::make_outbound(node, err));
-    EXPECT_NE(err.find("UDP"), std::string::npos);
-
-    node.remove("udp");
-    node["alpn"] = YAML::Load("[http/1.1]");
-    err.clear();
-    EXPECT_FALSE(ms::proxy::make_outbound(node, err));
-    EXPECT_NE(err.find("ALPN h2"), std::string::npos);
+#ifdef MIAOSPEED_HAVE_QUIC
+    EXPECT_EQ(err, "require alpn h3");
+    node.remove("alpn");
+    EXPECT_TRUE(ms::proxy::make_outbound(node, err)) << err;
+#endif
 }
 
 }  // namespace

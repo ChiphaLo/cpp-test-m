@@ -104,4 +104,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 代理协议均已原生实现。GostRelay、X365 已有原生出站；TrustTunnel 支持 TLS + HTTP/2 CONNECT 的 TCP 子集；XHTTP 已完整实现（见上方 `transport/xhttp` 行，reuse-settings 不做连接池） |
+| mihomo 中其余协议的原生实现 | 代理协议均已原生实现。GostRelay、X365 已有原生出站；TrustTunnel 支持 HTTP/2 与 HTTP/3 CONNECT 及 `_udp2` UDP 隧道（不做连接池）；XHTTP 已完整实现（见上方 `transport/xhttp` 行，reuse-settings 不做连接池） |

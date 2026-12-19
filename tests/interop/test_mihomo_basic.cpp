@@ -153,4 +153,43 @@ TEST(MihomoTrustTunnel, Http2ConnectTcp) {
     run_case({"trusttunnel-h2-connect", in, out, false, 65536});
 }
 
+const std::string kTrustIn = "{name: trust, type: trusttunnel, listen: 127.0.0.1, port: {PORT}, "
+                             "users: [{username: user, password: pass}], certificate: {CERT}, private-key: {KEY}, "
+                             "network: [tcp, udp]}";
+
+TEST(MihomoTrustTunnel, Http2Udp) {
+    run_case({"trusttunnel-h2-udp", kTrustIn,
+              "{name: trust, type: trusttunnel, server: 127.0.0.1, port: {PORT}, username: user, password: pass, "
+              "skip-cert-verify: true, udp: true, alpn: [h2, http/1.1], max-connections: 4, health-check: true}",
+              true, 200000});
+}
+
+#ifdef MIAOSPEED_HAVE_QUIC
+TEST(MihomoTrustTunnel, Http3TcpAndUdp) {
+    run_case({"trusttunnel-h3", kTrustIn,
+              "{name: trust, type: trusttunnel, server: 127.0.0.1, port: {PORT}, username: user, password: pass, "
+              "skip-cert-verify: true, udp: true, quic: true, congestion-controller: bbr}",
+              true, 1000000});
+}
+
+TEST(MihomoTrustTunnel, Http3WrongPassword) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = std::to_string(interop::free_port());
+    interop::MihomoServer srv({interop::replace_all(kTrustIn, "{PORT}", port)});
+    ASSERT_TRUE(srv.ready()) << srv.log_text();
+    std::string err;
+    auto ob = ms::proxy::make_outbound(
+        YAML::Load("{name: t, type: trusttunnel, server: 127.0.0.1, port: " + port +
+                   ", username: user, password: wrong, skip-cert-verify: true, quic: true}"),
+        err);
+    ASSERT_TRUE(ob) << err;
+    try {
+        ob->dial("127.0.0.1", 9, ms::net::after_ms(5000));
+        ADD_FAILURE() << "dial succeeded with a wrong password";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("unexpected status code"), std::string::npos) << e.what();
+    }
+}
+#endif
+
 }  // namespace

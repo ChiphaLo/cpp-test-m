@@ -1,8 +1,31 @@
+// TrustTunnel (mihomo adapter/outbound/trusttunnel.go, transport/trusttunnel):
+// HTTP CONNECT over HTTP/2 on TLS, or over HTTP/3 with `quic: true`, with
+// Basic proxy authorization. A CONNECT to the magic authority "_udp2"
+// carries UDP packets framed as
+//   client: [u32 length][16 source ip][u16 port][16 destination ip][u16 port]
+//           [u8 app name length][app name][payload]
+//   server: [u32 length][16 source ip][u16 port][16 destination ip][u16 port]
+//           [payload]
+// where addresses are IPv6, or IPv4 in the last four bytes of zeros, and
+// the length counts everything after itself.
+//
+// mihomo pools connections (max-connections, min-streams, max-streams) and
+// can health-check them. Here every dial and UDP association opens a
+// connection of its own, so those options are only read.
 #include "proxy/protocols.hpp"
 
+#include <arpa/inet.h>
+
+#include <algorithm>
+#include <cstring>
+
 #include "core/challenge.hpp"
+#include "net/dns.hpp"
 #include "net/url.hpp"
 #include "proxy/transport.hpp"
+#ifdef MIAOSPEED_HAVE_QUIC
+#include "proxy/h3_tunnel.hpp"
+#endif
 
 #ifndef MIAOSPEED_VERSION_STRING
 #define MIAOSPEED_VERSION_STRING "4.6.X"
@@ -10,6 +33,10 @@
 
 namespace ms::proxy {
 namespace {
+
+constexpr const char* kUdpMagic = "_udp2";
+constexpr const char* kAppName = "miaospeed";
+constexpr std::size_t kAddressHeader = 16 + 2 + 16 + 2;
 
 const char* runtime_platform() {
 #if defined(_WIN32)
@@ -23,45 +50,122 @@ const char* runtime_platform() {
 #endif
 }
 
+// buildPaddingIP / parse16BytesIP.
+std::string padded_ip(const std::string& ip) {
+    std::string out(16, '\0');
+    if (inet_pton(AF_INET6, ip.c_str(), out.data()) == 1) return out;
+    if (inet_pton(AF_INET, ip.c_str(), out.data() + 12) == 1) return out;
+    fail("trusttunnel: only support IP");
+}
+
+std::string unpadded_ip(const char* p) {
+    static const char zeros[12] = {};
+    char text[INET6_ADDRSTRLEN];
+    const bool loopback6 = p[12] == 0 && p[13] == 0 && p[14] == 0 && p[15] == 1;
+    if (std::memcmp(p, zeros, 12) == 0 && !loopback6) inet_ntop(AF_INET, p + 12, text, sizeof text);
+    else inet_ntop(AF_INET6, p, text, sizeof text);
+    return text;
+}
+
+class Packets final : public net::PacketConn {
+public:
+    explicit Packets(StreamPtr s) : s_(std::move(s)) {}
+
+    void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
+        if (!s_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
+        std::string ip = to.host;
+        if (ip.size() > 2 && ip.front() == '[') ip = ip.substr(1, ip.size() - 2);
+        if (!net::is_ip_literal(ip)) {
+            const auto ips = net::resolve_system(ip, net::Network::Tcp, dl);
+            if (ips.empty()) throw NetError(NetError::Kind::Resolve, "can't resolve ip: " + to.host);
+            ip = ips.front();
+        }
+        const std::string app(kAppName);
+        std::string frame;
+        put_be32(frame, static_cast<std::uint32_t>(kAddressHeader + 1 + app.size() + n));
+        frame.append(18, '\0');  // source address and port: unknown
+        frame += padded_ip(ip);
+        put_be16(frame, to.port);
+        frame += static_cast<char>(app.size());
+        frame += app;
+        frame.append(static_cast<const char*>(buf), n);
+        s_->write_all(frame, dl);
+    }
+
+    std::size_t recv_from(void* buf, std::size_t n, net::Endpoint& from, Deadline dl) override {
+        if (!s_) throw NetError(NetError::Kind::Closed, "trusttunnel: closed");
+        char header[4 + kAddressHeader];
+        s_->read_exact(header, sizeof header, dl);
+        const auto length = be32(header);
+        if (length < kAddressHeader || length - kAddressHeader > (1u << 20))
+            fail("trusttunnel: invalid udp length: " + std::to_string(length));
+        std::string payload(length - kAddressHeader, '\0');
+        if (!payload.empty()) s_->read_exact(payload.data(), payload.size(), dl);
+        from.host = unpadded_ip(header + 4);
+        from.port = be16(header + 4 + 16);
+        return payload.copy(static_cast<char*>(buf), n);
+    }
+
+    void close() override {
+        if (s_) s_->close();
+        s_.reset();
+    }
+
+private:
+    StreamPtr s_;
+};
+
 class TrustTunnelOutbound final : public Outbound {
 public:
     std::string type_name() const override { return "TrustTunnel"; }
+    bool supports_udp() const override { return udp; }
 
     StreamPtr dial(const std::string& host, std::uint16_t target_port, Deadline dl) override {
-        auto tls = tls_config;
-        StreamPtr conn = dial_server(server, port, dl, opts);
-        conn = tls_handshake(std::move(conn), tls, dl);
-        const std::string target = net::join_host_port(host, target_port);
-        const std::string auth = "Basic " + core::base64_std(username + ":" + password);
-        Headers headers = {
-            {"user-agent", std::string(runtime_platform()) + " miaospeed/" + MIAOSPEED_VERSION_STRING},
-            {"proxy-authorization", auth},
-        };
-        return h2_connect_client(std::move(conn), target, headers, dl);
+        return open(net::join_host_port(host, target_port),
+                    std::string(runtime_platform()) + " miaospeed/" + MIAOSPEED_VERSION_STRING, dl);
+    }
+
+    PacketConnPtr listen_packet(Deadline dl) override {
+        return std::make_unique<Packets>(open(kUdpMagic, std::string(runtime_platform()) + " " + kUdpMagic, dl));
     }
 
     Opts opts;
     TlsConfig tls_config;
     std::string username, password;
+    bool udp = false, quic = false;
+#ifdef MIAOSPEED_HAVE_QUIC
+    std::unique_ptr<QuicOptions> quic_options;
+#endif
+
+private:
+    std::string auth() const { return "Basic " + core::base64_std(username + ":" + password); }
+
+    StreamPtr open(const std::string& authority, const std::string& user_agent, Deadline dl) {
+#ifdef MIAOSPEED_HAVE_QUIC
+        if (quic) {
+            auto q = quic_connect(opts, *quic_options, dl);
+            h3::open_control(*q, {}, dl);
+            auto s = q->open_bidi(dl);
+            s->write_all(h3::frame(h3::kFrameHeaders, h3::literal_headers({{":method", "CONNECT"},
+                                                                           {":authority", authority},
+                                                                           {"user-agent", user_agent},
+                                                                           {"proxy-authorization", auth()}})),
+                         dl);
+            const int status = h3::read_status(*s, dl);
+            if (status != 200) fail("unexpected status code: " + std::to_string(status));
+            return h3::data_stream(std::move(q), std::move(s));
+        }
+#endif
+        StreamPtr conn = dial_server(server, port, dl, opts);
+        conn = tls_handshake(std::move(conn), tls_config, dl);
+        Headers headers = {{"user-agent", user_agent}, {"proxy-authorization", auth()}};
+        return h2_connect_client(std::move(conn), authority, headers, dl);
+    }
 };
 
 }  // namespace
 
 OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
-    if (o.boolean("quic")) {
-        err = "trusttunnel: QUIC is not supported; use quic: false";
-        return nullptr;
-    }
-    if (o.boolean("udp")) {
-        err = "trusttunnel: UDP tunneling is not supported";
-        return nullptr;
-    }
-    if (o.boolean("health-check") || o.integer("max-connections") != 0 ||
-        o.integer("min-streams") != 0 || o.integer("max-streams") != 0) {
-        err = "trusttunnel: connection pooling options are not supported yet";
-        return nullptr;
-    }
-
     auto outbound = std::make_unique<TrustTunnelOutbound>();
     outbound->opts = o;
     outbound->server = o.str("server");
@@ -73,11 +177,29 @@ OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
     outbound->port = static_cast<std::uint16_t>(raw_port);
     outbound->username = o.str("username");
     outbound->password = o.str("password");
-    outbound->tls_config = parse_tls(o, outbound->server, "sni");
-    outbound->tls_config.enabled = true;  // TrustTunnel is always HTTPS.
-    if (outbound->tls_config.alpn.empty()) outbound->tls_config.alpn = {"h2"};
-    if (outbound->tls_config.alpn.size() != 1 || outbound->tls_config.alpn.front() != "h2") {
-        err = "trusttunnel: this implementation requires ALPN h2 only";
+    outbound->udp = o.boolean("udp");
+    outbound->quic = o.boolean("quic");
+    try {
+        outbound->tls_config = parse_tls(o, outbound->server, "sni");
+        outbound->tls_config.enabled = true;  // TrustTunnel is always HTTPS.
+        auto& alpn = outbound->tls_config.alpn;
+        const char* want = outbound->quic ? "h3" : "h2";
+        if (alpn.empty()) alpn = {want};
+        else if (std::find(alpn.begin(), alpn.end(), want) == alpn.end())
+            fail(std::string("require alpn ") + want);
+        if (outbound->quic) {
+#ifdef MIAOSPEED_HAVE_QUIC
+            outbound->quic_options = std::make_unique<QuicOptions>(o);
+            outbound->quic_options->alpn = alpn;
+            const auto cc = o.str("congestion-controller");
+            outbound->quic_options->congestion =
+                cc == "new_reno" ? "reno" : cc == "bbr" || cc == "bbr_meta_v1" || cc == "bbr_meta_v2" ? "bbr" : "cubic";
+#else
+            fail("TrustTunnel QUIC requires a build with MIAOSPEED_WITH_QUIC=ON");
+#endif
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
         return nullptr;
     }
     return outbound;
