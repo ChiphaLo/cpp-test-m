@@ -206,6 +206,8 @@ Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道
 运行时不需要外部 mihomo 进程。尚未实现的协议为 ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
+插件方面，Shadowsocks 与 Snell 的 `restls`、Shadowsocks 的 `kcptun` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
+
 传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。
 
 其他有意或暂时的差异：

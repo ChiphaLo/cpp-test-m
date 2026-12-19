@@ -79,6 +79,60 @@ Bytes hash_of(const char* md, const Bytes& data) {
     return crypto::sha256(data);
 }
 
+// AES-256-GCM with a 32-byte nonce, as JLS uses it.
+bool jls_gcm(bool seal, const Bytes& key, const Bytes& nonce, const Bytes& in, Bytes& out) {
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    bool ok = EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr, seal ? 1 : 0) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(nonce.size()), nullptr) == 1 &&
+              EVP_CipherInit_ex(ctx, nullptr, nullptr, reinterpret_cast<const unsigned char*>(key.data()),
+                                reinterpret_cast<const unsigned char*>(nonce.data()), seal ? 1 : 0) == 1;
+    const std::size_t body = seal ? in.size() : (in.size() >= 16 ? in.size() - 16 : 0);
+    if (!seal && in.size() < 16) ok = false;
+    out.assign(body + (seal ? 16 : 0), '\0');
+    int n = 0, f = 0;
+    if (ok && body)
+        ok = EVP_CipherUpdate(ctx, reinterpret_cast<unsigned char*>(out.data()), &n,
+                              reinterpret_cast<const unsigned char*>(in.data()), static_cast<int>(body)) == 1;
+    if (ok && !seal)
+        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<char*>(in.data() + body)) == 1;
+    if (ok) ok = EVP_CipherFinal_ex(ctx, reinterpret_cast<unsigned char*>(out.data()) + n, &f) == 1;
+    if (ok && seal) ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.data() + body) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
+// The TLS 1.2 / 1.1 downgrade canaries and the HelloRetryRequest suffix.
+bool jls_forbidden_suffix(const Bytes& r) {
+    static const char kHrrTail[] = "\x07\x9E\x09\xE2\xC8\xA8\x33\x9C";
+    const Bytes tail = r.substr(r.size() - 8);
+    return tail == Bytes("DOWNGRD\x01", 8) || tail == Bytes("DOWNGRD\x00", 8) || tail == Bytes(kHrrTail, 8);
+}
+
+}  // namespace
+
+std::string jls_fake_random(const std::string& username, const std::string& password, const std::string& seed16,
+                            const std::string& auth_data) {
+    const Bytes nonce = crypto::sha256(username + auth_data);
+    const Bytes key = crypto::sha256(password + auth_data);
+    Bytes seed = seed16;
+    for (;;) {
+        Bytes out;
+        if (!jls_gcm(true, key, nonce, seed, out)) throw std::runtime_error("tls: jls seal failed");
+        if (!jls_forbidden_suffix(out)) return out;
+        seed = crypto::random_bytes(16);
+    }
+}
+
+bool jls_check_random(const std::string& username, const std::string& password, const std::string& random,
+                      const std::string& auth_data) {
+    if (random.size() != 32) return false;
+    Bytes plain;
+    return jls_gcm(false, crypto::sha256(password + auth_data), crypto::sha256(username + auth_data), random, plain) &&
+           plain.size() == 16;
+}
+
+namespace {
+
 class Reader {
 public:
     explicit Reader(std::string_view d) : d_(d) {}
@@ -317,6 +371,13 @@ private:
             session_id_ = opt_.session_id ? opt_.session_id(msg, random, kp_.priv, kp_.pub) : crypto::random_bytes(32);
             if (session_id_.size() != 32) fail("tls: session id must be 32 bytes");
             std::memcpy(msg.data() + sid_off, session_id_.data(), 32);
+            if (opt_.jls) {
+                if (opt_.session_id) fail("tls: jls cannot be combined with a custom session ID");
+                Bytes auth = msg;
+                std::memset(auth.data() + 6, 0, 32);
+                const Bytes fake = jls_fake_random(opt_.jls_username, opt_.jls_password, random.substr(0, 16), auth);
+                std::memcpy(msg.data() + 6, fake.data(), 32);
+            }
             transcript_ += msg;
         }
 
@@ -331,6 +392,7 @@ private:
     // ClientHelloOuter that carries it encrypted (RFC 9849 section 6.1).
     Bytes ech_client_hello(const Bytes& outer_random) {
         if (opt_.session_id) fail("tls: ECH cannot be combined with a custom session ID");
+        if (opt_.jls) fail("tls: jls cannot be used with encrypted client hello");
         const auto choice = pick_ech_config(opt_.ech_config_list);
         if (!choice) fail("ECH: the ECHConfigList contains no supported config");
         session_id_ = crypto::random_bytes(32);
@@ -411,6 +473,13 @@ private:
         server_random_ = Bytes(r.bytes(32));
         static const char kHrr[] = "\xCF\x21\xAD\x74\xE5\x9A\x61\x11\xBE\x1D\x8C\x02\x1E\x65\xB8\x91\xC2\xA2\x11\x16\x7A\xBB\x8C\x5E\x07\x9E\x09\xE2\xC8\xA8\x33\x9C";
         if (server_random_ == Bytes(kHrr, 32)) fail("tls: HelloRetryRequest is not supported");
+        if (opt_.jls) {
+            Bytes auth = msg;
+            std::memset(auth.data() + 6, 0, 32);
+            if (!jls_check_random(opt_.jls_username, opt_.jls_password, server_random_, auth))
+                fail("tls: jls authentication failed");
+            jls_ok_ = true;
+        }
         if (r.bytes(r.u8()) != session_id_) fail("tls: invalid ServerHello session id echo");
         const unsigned suite = r.u16();
         if (r.u8() != 0) fail("tls: unsupported compression method");
@@ -501,11 +570,12 @@ private:
                     chain.emplace_back(cert);
                     list.bytes(list.u16());
                 }
-                check_chain(chain);
+                // A JLS-authenticated server sends a camouflage certificate.
+                if (!jls_ok_) check_chain(chain);
             } else if (type == 15) {  // CertificateVerify
                 const unsigned scheme = r.u16();
                 const std::string_view sig = r.bytes(r.u16());
-                verify_signature(chain.front(), scheme, sig);
+                if (!jls_ok_) verify_signature(chain.front(), scheme, sig);
             } else if (type == 20) {  // Finished
                 const char* md = suite_->md;
                 const Bytes fk = hkdf_label(md, s_hs_, "finished", {}, suite_->hash_len);
@@ -716,6 +786,7 @@ private:
     net::StreamPtr inner_;
     MiniTlsOptions opt_;
     Bytes session_id_, server_random_;
+    bool jls_ok_ = false;
     Bytes inner_random_, inner_hello_;  // ECH
     unsigned grease_ = 0, grease2_ = 0;
     crypto::KeyPair kp_;

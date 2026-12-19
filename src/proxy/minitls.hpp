@@ -10,7 +10,7 @@
 // client certificates.
 //
 // It also sends an Encrypted Client Hello (RFC 9849) when given an
-// ECHConfigList, which OpenSSL 3.5 cannot do.
+// ECHConfigList, which OpenSSL 3.5 cannot do, and authenticates with JLS.
 #pragma once
 
 #include <cstdint>
@@ -42,7 +42,21 @@ struct MiniTlsOptions {
     // A raw ECHConfigList. When set, `sni` goes in the encrypted inner
     // hello and the handshake fails unless the server accepts it.
     std::string ech_config_list;
+    // JLS (ShadowQUIC's TLS authentication, also mihomo's "jls" plugin):
+    // the ClientHello random is an AES-GCM tag over a random seed keyed by
+    // the password, and the server proves the same in its random. Once the
+    // server is authenticated its (camouflage) certificate is not checked;
+    // otherwise the handshake fails with "tls: jls authentication failed".
+    bool jls = false;
+    std::string jls_username, jls_password;
 };
+
+// JLS fake random over `auth_data` (the hello message with its random
+// zeroed); `seed16` is the random seed. Exposed for tests.
+std::string jls_fake_random(const std::string& username, const std::string& password, const std::string& seed16,
+                            const std::string& auth_data);
+bool jls_check_random(const std::string& username, const std::string& password, const std::string& random,
+                      const std::string& auth_data);
 
 // The ECHConfig the client uses from a list: the first version 0xfe0d
 // config with an X25519 KEM, a supported HPKE suite and no mandatory

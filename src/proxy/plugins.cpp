@@ -548,7 +548,22 @@ KcptunOptions parse_kcptun(const Opts& po) {
 }
 
 StreamPtr restls_client(StreamPtr, const RestlsOptions&, Deadline) { fail("restls: not implemented yet"); }
-StreamPtr jls_client(StreamPtr, const JlsOptions&, Deadline) { fail("jls: not implemented yet"); }
+std::string jls_check(const JlsOptions& o) {
+    if (o.host.empty()) return "jls: server name is required";
+    if (o.username.empty()) return "jls: username is required";
+    if (o.password.empty()) return "jls: password is required";
+    return {};
+}
+
+StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl) {
+    MiniTlsOptions t;
+    t.sni = o.host;
+    t.alpn = o.alpn.empty() ? std::vector<std::string>{"h2", "http/1.1"} : o.alpn;
+    t.jls = true;
+    t.jls_username = o.username;
+    t.jls_password = o.password;
+    return minitls_client(std::move(s), t, dl);
+}
 StreamPtr kcptun_dial(const KcptunOptions&, const std::string&, std::uint16_t, const Opts&, Deadline) {
     fail("kcptun: not implemented yet");
 }

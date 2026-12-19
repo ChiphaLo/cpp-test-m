@@ -638,6 +638,10 @@ bool parse_plugin(const Opts& o, SsOutbound& ob, std::string& err) {
     if (plugin == "jls") {
         pc.mode = "jls";
         pc.jls = parse_jls(po);
+        if (const auto e = jls_check(pc.jls); !e.empty()) {
+            err = "ss " + ob.addr() + " initialize jls-plugin error: " + e;
+            return false;
+        }
         return true;
     }
     if (plugin == "kcptun") {

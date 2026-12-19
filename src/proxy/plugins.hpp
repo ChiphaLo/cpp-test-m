@@ -38,6 +38,8 @@ struct JlsOptions {
     std::vector<std::string> alpn;
 };
 JlsOptions parse_jls(const Opts& po);
+// mihomo's construction-time check; empty when the options are usable.
+std::string jls_check(const JlsOptions& o);
 StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl);
 
 struct KcptunOptions {

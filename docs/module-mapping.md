@@ -60,6 +60,7 @@
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 | mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
+| mihomo `transport/jls`、metacubex/jls-tls `jls.go` | `src/proxy/minitls.{hpp,cpp}`、`plugins.cpp` | JLS 伪随机数（AES-256-GCM、32 字节 nonce、避开降级标记与 HRR 后缀）、ServerHello 认证、认证后跳过伪装证书校验；Shadowsocks / Snell 插件与 AnyTLS `jls-opts` |
 | mihomo `component/ech`、Go `crypto/tls` ECH 客户端 | `src/proxy/hpke.{hpp,cpp}`、`minitls.{hpp,cpp}`、`tls.cpp`、`net/dns.cpp` | `ech-opts`（config / HTTPS 记录查询 / query-server-name）、HPKE base 模式、ECHConfigList 选择、内外层 ClientHello 与接受确认；QUIC 上的 ECH、retry configs 与 HelloRetryRequest 不支持 |
 | mihomo `adapter/outbound/singmux.go`，metacubex/sing-mux | `src/proxy/singmux.{hpp,cpp}` | 包装任意出站；smux v1、yamux 与 h2mux（nghttp2）会话，填充、UDP 与 Brutal 带宽交换；不做会话池 |
 
