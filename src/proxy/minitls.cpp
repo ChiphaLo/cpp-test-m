@@ -188,6 +188,92 @@ X509_STORE* root_store() {
     return store;
 }
 
+
+bool is_ip(const std::string& s) {
+    return s.find(':') != std::string::npos || s.find_first_not_of("0123456789.") == std::string::npos;
+}
+
+X509* der_to_x509(const Bytes& der) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(der.data());
+    return d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+}
+
+}  // namespace
+
+void tls_verify_chain(const std::vector<std::string>& chain, const std::string& host) {
+    if (chain.empty()) fail("tls: empty certificate chain");
+    X509* leaf = der_to_x509(chain.front());
+    STACK_OF(X509)* inter = sk_X509_new_null();
+    for (std::size_t i = 1; i < chain.size(); ++i)
+        if (X509* c = der_to_x509(chain[i])) sk_X509_push(inter, c);
+    X509_STORE_CTX* ctx = X509_STORE_CTX_new();
+    bool ok = leaf && X509_STORE_CTX_init(ctx, root_store(), leaf, inter) == 1;
+    if (ok && !host.empty()) {
+        X509_VERIFY_PARAM* p = X509_STORE_CTX_get0_param(ctx);
+        if (is_ip(host)) X509_VERIFY_PARAM_set1_ip_asc(p, host.c_str());
+        else X509_VERIFY_PARAM_set1_host(p, host.c_str(), 0);
+    }
+    int vr = X509_V_OK;
+    if (ok) {
+        ok = X509_verify_cert(ctx) == 1;
+        if (!ok) vr = X509_STORE_CTX_get_error(ctx);
+    }
+    X509_STORE_CTX_free(ctx);
+    sk_X509_pop_free(inter, X509_free);
+    X509_free(leaf);
+    ERR_clear_error();
+    if (!ok) fail(std::string("tls: failed to verify certificate: ") + X509_verify_cert_error_string(vr));
+}
+
+void tls_verify_signature(const std::string& leaf_der, unsigned scheme, std::string_view content,
+                          std::string_view sig, bool tls12) {
+    X509* leaf = der_to_x509(leaf_der);
+    if (!leaf) fail("tls: bad certificate");
+    EVP_PKEY* key = X509_get_pubkey(leaf);
+    X509_free(leaf);
+    if (!key) fail("tls: missing certificate public key");
+    if ((EVP_PKEY_get_id(key) == EVP_PKEY_ED25519) != (scheme == 0x0807)) {
+        EVP_PKEY_free(key);
+        fail("tls: wrong signature scheme for the certificate key");
+    }
+    const EVP_MD* md = nullptr;
+    bool pss = false, ok_scheme = true;
+    switch (scheme) {
+        case 0x0403: md = EVP_sha256(); break;
+        case 0x0503: md = EVP_sha384(); break;
+        case 0x0603: md = EVP_sha512(); break;
+        case 0x0804: md = EVP_sha256(); pss = true; break;
+        case 0x0805: md = EVP_sha384(); pss = true; break;
+        case 0x0806: md = EVP_sha512(); pss = true; break;
+        case 0x0807: md = nullptr; break;
+        // TLS 1.2 ServerKeyExchange also allows PKCS #1 v1.5 and SHA-1.
+        case 0x0401: md = EVP_sha256(); ok_scheme = tls12; break;
+        case 0x0501: md = EVP_sha384(); ok_scheme = tls12; break;
+        case 0x0601: md = EVP_sha512(); ok_scheme = tls12; break;
+        case 0x0201: case 0x0203: md = EVP_sha1(); ok_scheme = tls12; break;
+        default: ok_scheme = false;
+    }
+    if (!ok_scheme) {
+        EVP_PKEY_free(key);
+        fail("tls: unsupported signature scheme");
+    }
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    EVP_PKEY_CTX* pctx = nullptr;
+    bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, nullptr, key) == 1;
+    if (ok && pss) {
+        ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) > 0 &&
+             EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) > 0;
+    }
+    ok = ok && EVP_DigestVerify(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
+                                reinterpret_cast<const unsigned char*>(content.data()), content.size()) == 1;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    ERR_clear_error();
+    if (!ok) fail(tls12 ? "tls: bad ServerKeyExchange signature" : "tls: bad CertificateVerify signature");
+}
+
+namespace {
+
 class Conn final : public MiniTlsConn {
 public:
     Conn(net::StreamPtr inner, MiniTlsOptions opt) : inner_(std::move(inner)), opt_(std::move(opt)) {}
@@ -254,6 +340,28 @@ public:
         return o;
     }
     std::string server_random() const override { return server_random_; }
+    bool first_record_unmasked() const override { return first_record_unmasked_; }
+    std::string client_finished_record() const override { return client_finished_record_; }
+    bool open_record(const std::string& record, std::uint8_t& type, std::string& body) override {
+        if (record.size() < 5 || static_cast<std::uint8_t>(record[0]) != kAppData) return false;
+        Bytes plain;
+        if (!rkey_->open(nonce(riv_, rseq_), std::string_view(record).substr(5), plain, std::string_view(record).substr(0, 5)))
+            return false;
+        ++rseq_;
+        std::size_t end = plain.size();
+        while (end > 0 && plain[end - 1] == 0) --end;
+        if (end == 0) return false;
+        type = static_cast<std::uint8_t>(plain[end - 1]);
+        plain.resize(end - 1);
+        // A KeyUpdate changes the read keys; no reply is sent, since the
+        // caller owns the write side (Restls never writes real TLS records).
+        if (type == kHandshake && plain.size() == 5 && plain[0] == 24) {
+            s_ap_ = hkdf_label(suite_->md, s_ap_, "traffic upd", {}, suite_->hash_len);
+            set_read_keys(s_ap_);
+        }
+        body = std::move(plain);
+        return true;
+    }
 
 private:
     // ---------------------------------------------------------- handshake
@@ -438,10 +546,6 @@ private:
         return handshake_message(1, outer);
     }
 
-    static bool is_ip(const std::string& s) {
-        return s.find(':') != std::string::npos || s.find_first_not_of("0123456789.") == std::string::npos;
-    }
-
     // Reads the next handshake message (from plaintext records before keys,
     // encrypted records after).
     Bytes next_handshake_message(Deadline dl) {
@@ -604,7 +708,8 @@ private:
         u24put(fin, suite_->hash_len);
         fin += crypto::hmac(md, fk, th);
         Bytes out("\x14\x03\x03\x00\x01\x01", 6);  // middlebox-compat ChangeCipherSpec
-        out += seal_record(kHandshake, fin);
+        client_finished_record_ = seal_record(kHandshake, fin);
+        out += client_finished_record_;
         inner_->write_all(out, dl);
         set_read_keys(s_ap_);
         set_write_keys(c_ap_);
@@ -623,32 +728,7 @@ private:
             return;
         }
         if (!opt_.verify) return;
-        X509* leaf = der_to_x509(chain.front());
-        STACK_OF(X509)* inter = sk_X509_new_null();
-        for (std::size_t i = 1; i < chain.size(); ++i)
-            if (X509* c = der_to_x509(chain[i])) sk_X509_push(inter, c);
-        X509_STORE_CTX* ctx = X509_STORE_CTX_new();
-        bool ok = leaf && X509_STORE_CTX_init(ctx, root_store(), leaf, inter) == 1;
-        if (ok && !opt_.sni.empty()) {
-            X509_VERIFY_PARAM* p = X509_STORE_CTX_get0_param(ctx);
-            if (is_ip(opt_.sni)) X509_VERIFY_PARAM_set1_ip_asc(p, opt_.sni.c_str());
-            else X509_VERIFY_PARAM_set1_host(p, opt_.sni.c_str(), 0);
-        }
-        int vr = X509_V_OK;
-        if (ok) {
-            ok = X509_verify_cert(ctx) == 1;
-            if (!ok) vr = X509_STORE_CTX_get_error(ctx);
-        }
-        X509_STORE_CTX_free(ctx);
-        sk_X509_pop_free(inter, X509_free);
-        X509_free(leaf);
-        ERR_clear_error();
-        if (!ok) fail(std::string("tls: failed to verify certificate: ") + X509_verify_cert_error_string(vr));
-    }
-
-    static X509* der_to_x509(const Bytes& der) {
-        const unsigned char* p = reinterpret_cast<const unsigned char*>(der.data());
-        return d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+        tls_verify_chain(chain, opt_.sni);
     }
 
     void verify_signature(const Bytes& leaf_der, unsigned scheme, std::string_view sig) {
@@ -656,40 +736,7 @@ private:
         content += "TLS 1.3, server CertificateVerify";
         content.push_back('\0');
         content += hash_of(suite_->md, transcript_);
-        X509* leaf = der_to_x509(leaf_der);
-        if (!leaf) fail("tls: bad certificate");
-        EVP_PKEY* key = X509_get_pubkey(leaf);
-        X509_free(leaf);
-        if (!key) fail("tls: missing certificate public key");
-        if ((EVP_PKEY_get_id(key) == EVP_PKEY_ED25519) != (scheme == 0x0807)) {
-            EVP_PKEY_free(key);
-            fail("tls: wrong CertificateVerify signature scheme");
-        }
-        const EVP_MD* md = nullptr;
-        bool pss = false;
-        switch (scheme) {
-            case 0x0403: md = EVP_sha256(); break;
-            case 0x0503: md = EVP_sha384(); break;
-            case 0x0603: md = EVP_sha512(); break;
-            case 0x0804: md = EVP_sha256(); pss = true; break;
-            case 0x0805: md = EVP_sha384(); pss = true; break;
-            case 0x0806: md = EVP_sha512(); pss = true; break;
-            case 0x0807: md = nullptr; break;
-            default: EVP_PKEY_free(key); fail("tls: unsupported signature scheme");
-        }
-        EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-        EVP_PKEY_CTX* pctx = nullptr;
-        bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, nullptr, key) == 1;
-        if (ok && pss) {
-            ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) > 0 &&
-                 EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) > 0;
-        }
-        ok = ok && EVP_DigestVerify(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
-                                    reinterpret_cast<const unsigned char*>(content.data()), content.size()) == 1;
-        EVP_MD_CTX_free(ctx);
-        EVP_PKEY_free(key);
-        ERR_clear_error();
-        if (!ok) fail("tls: bad CertificateVerify signature");
+        tls_verify_signature(leaf_der, scheme, content, sig, false);
     }
 
     void handle_post_handshake(const Bytes& body, Deadline dl) {
@@ -775,7 +822,23 @@ private:
         if (!encrypted) return true;
         if (type != kAppData) fail("tls: unexpected plaintext record");
         Bytes plain;
-        if (!rkey_->open(nonce(riv_, rseq_++), body, plain, hdr)) fail("tls: record authentication failed");
+        if (opt_.first_record_mask && !first_record_seen_) {
+            // Restls: the server XORs a MAC into the start of its first
+            // encrypted record. Unmask; if that fails, the record came from
+            // an ordinary server and must open as it is.
+            first_record_seen_ = true;
+            const Bytes mask = opt_.first_record_mask(server_random_);
+            Bytes unmasked = body;
+            for (std::size_t i = 0; i < mask.size() && i < unmasked.size(); ++i) unmasked[i] ^= mask[i];
+            if (rkey_->open(nonce(riv_, rseq_), unmasked, plain, hdr)) {
+                first_record_unmasked_ = true;
+                ++rseq_;
+            } else if (!rkey_->open(nonce(riv_, rseq_++), body, plain, hdr)) {
+                fail("tls: record authentication failed");
+            }
+        } else if (!rkey_->open(nonce(riv_, rseq_++), body, plain, hdr)) {
+            fail("tls: record authentication failed");
+        }
         std::size_t end = plain.size();
         while (end > 0 && plain[end - 1] == 0) --end;
         if (end == 0) fail("tls: record without content type");
@@ -791,6 +854,8 @@ private:
     MiniTlsOptions opt_;
     Bytes session_id_, server_random_;
     bool jls_ok_ = false;
+    bool first_record_seen_ = false, first_record_unmasked_ = false;
+    Bytes client_finished_record_;
     Bytes inner_random_, inner_hello_;  // ECH
     unsigned grease_ = 0, grease2_ = 0;
     crypto::KeyPair kp_;

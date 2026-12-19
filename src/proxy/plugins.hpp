@@ -27,10 +27,14 @@ ShadowTlsOptions parse_shadow_tls(const Opts& po, const std::string& client_fing
 StreamPtr shadow_tls_client(StreamPtr s, const ShadowTlsOptions& o, Deadline dl);
 
 struct RestlsOptions {
-    std::string password, host, version_hint, script, fingerprint, client_fingerprint;
+    std::string password, host, version_hint, script, fingerprint, client_fingerprint, name_cert_verify;
     bool skip_verify = false;
+    bool force_tls12 = false;  // offer TLS 1.2 only (mihomo's test option)
+    std::vector<std::string> alpn;
 };
 RestlsOptions parse_restls(const Opts& po, const std::string& client_fingerprint);
+// mihomo's NewRestlsConfig / SetFingerprint errors; empty when valid.
+std::string restls_check(const RestlsOptions& o);
 StreamPtr restls_client(StreamPtr s, const RestlsOptions& o, Deadline dl);
 
 struct JlsOptions {

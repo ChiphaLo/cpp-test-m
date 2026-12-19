@@ -241,11 +241,21 @@ Shadowsocks 的 `kcptun` 插件按 mihomo 的 `transport/kcptun` 与 kcp-go 实�
 - **压缩与复用**：未设 `nocomp` 时外层是 snappy 分帧流（本端以不压缩块发送，能解压对端的压缩块）；其上是 smux（`smuxver` 1 或 2、`framesize`、`streambuf`），并按 `keepalive` 发送保活帧。`ratelimit`（字节每秒）、`dscp`、`sockbuf` 生效。
 - 每次拨号新建一条 KCP 会话、只开一个 smux 流，`conn`、`autoexpire`、`scavengettl`、`smuxbuf` 只解析不起作用，即不像 mihomo 那样在多次拨号间复用会话。
 
+## Restls
+
+Shadowsocks、Snell 的 `restls` 插件与 AnyTLS 的 `restls-opts` 按 restls-client-go v0.1.9（mihomo 的 `transport/restls`）实现，服务端是 mihomo 入站的 `res-tls`。
+
+- **握手认证**：密钥为 `blake3.DeriveKey("restls-traffic-key", password)`。`version-hint: tls13` 时会话 ID 前 16 字节是对 ClientHello 各 key share 的带密钥 BLAKE3；`tls12` 时预先生成 X25519、P-256、P-384 三把 ECDHE 密钥，会话 ID 按 11/11/10 字节放三者的 MAC，ClientKeyExchange 使用服务端所选曲线那一把。服务端把对 server random 的 MAC 异或进第一条加密记录（TLS 1.3 的加密握手、TLS 1.2 的 Finished），客户端去掉掩码后才能解密；去掉掩码解不开而原样能解开，说明对端不是 Restls 服务端或密码不对，拨号报 `restls: server authentication failed`（restls-client-go 此时会退化成普通 TLS 继续）。
+- **TLS 1.2**：自带一个 ECDHE 客户端，支持 AES-GCM 与 ChaCha20-Poly1305 套件、extended master secret、会话票据消息，校验 ServerKeyExchange 签名；`force-tls12` 只提供 TLS 1.2。TLS 1.2 下若服务端选了 TLS 1.3 会报错。
+- **数据记录**：握手后不再用 TLS 密钥发数据，改发 Restls 记录：8 字节 MAC、掩码后的长度与命令、数据和随机填充；TLS 1.2 GCM 时带与 Go 相同的显式计数器。`restls-script`（默认 `250?100<1,350~100<1,600~100,300~200,300~100`）决定前几条记录的长度和要求对端回复的条数，等待回复期间数据先缓存；对端要求时发送空的回复记录。中途转发来的目标站点原始记录（如会话票据）用 TLS 密钥解开后丢弃。
+- **证书**：`skip-cert-verify`、`fingerprint`（任一证书的 SHA-256；命中中间证书时以它为唯一信任根）与 `name-cert-verify` 与 mihomo 相同；AnyTLS 使用外层的 `sni`、`alpn`、`skip-cert-verify`、`fingerprint`。`version-hint`、脚本与指纹的错误在解析配置时报出，文字与 mihomo 一致。
+- `client-fingerprint` 不区分浏览器，统一使用类 Chrome 的 ClientHello。
+
 ## 未实现与已知差异
 
 运行时不需要外部 mihomo 进程，mihomo 支持的代理协议均已原生实现。
 
-插件方面，Shadowsocks 与 Snell 的 `restls` 尚未实现，配置后拨号会报错。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
+插件方面，`restls` 已实现（见上文）。`jls`（Shadowsocks、Snell 的插件，AnyTLS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 
 传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。
 
@@ -281,6 +291,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
 - `tests/interop/test_mihomo_kcptun.cpp` 对 mihomo 带 `kcp-tun` 的 Shadowsocks 监听器测试 kcptun 的默认配置、四种模式、14 种加密、FEC 开关、snappy 开关、smux v2、错误密钥，以及双向丢包时的重传与 FEC 恢复；`tests/unit/test_kcptun.cpp` 用 klauspost/reedsolomon 生成的向量校验 Reed-Solomon 编码。
+- `tests/interop/test_mihomo_restls.cpp` 对 mihomo 带 `res-tls` 的 Shadowsocks、Snell、AnyTLS 监听器测试 Restls：TLS 1.3 与 TLS 1.2（GCM 计数器）两种握手、双方都要求回复的自定义脚本、证书指纹、错误密码与错误指纹，以及与 mihomo 一致的配置错误。
 - `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、中途关闭发送 RESET 和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。

@@ -34,6 +34,8 @@ Bytes hkdf_extract(const char* md, std::string_view salt, std::string_view ikm);
 // BLAKE3 key derivation (blake3.DeriveKey) and keyed hash.
 Bytes blake3_derive_key(std::string_view context, std::string_view material, std::size_t len);
 Bytes blake3_hash(std::string_view data, std::size_t len = 32);
+// Keyed BLAKE3 (blake3.New(len, key)); `key` must be 32 bytes.
+Bytes blake3_keyed(std::string_view key, std::string_view data, std::size_t len = 32);
 // BLAKE2b with a digest of 1 to 64 bytes (unkeyed).
 Bytes blake2b(std::string_view data, std::size_t len, std::string_view key = {});
 // Argon2id, RFC 9106 (golang.org/x/crypto/argon2.IDKey with secret and ad empty).

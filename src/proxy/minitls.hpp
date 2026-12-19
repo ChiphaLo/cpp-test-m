@@ -49,6 +49,10 @@ struct MiniTlsOptions {
     // otherwise the handshake fails with "tls: jls authentication failed".
     bool jls = false;
     std::string jls_username, jls_password;
+    // Restls: given the server random, the mask the server XORs into the
+    // body of its first encrypted record. When unmasking fails the record
+    // is opened as it is and first_record_unmasked() stays false.
+    std::function<std::string(const std::string& server_random)> first_record_mask;
 };
 
 // JLS fake random over `auth_data` (the hello message with its random
@@ -74,7 +78,25 @@ class MiniTlsConn : public net::TlsConn {
 public:
     // ShadowTLS-style access to the record layer: the shared secrets.
     virtual std::string server_random() const = 0;
+    // Restls: whether the first encrypted server record was masked, the
+    // client Finished record as sent (header included), and opening of a
+    // raw post-handshake record with the read keys (false when it does not
+    // authenticate). The caller reads raw records from inner() itself.
+    virtual bool first_record_unmasked() const { return false; }
+    virtual std::string client_finished_record() const { return {}; }
+    virtual bool open_record(const std::string& record, std::uint8_t& type, std::string& body) {
+        (void)record, (void)type, (void)body;
+        return false;
+    }
 };
+
+// PKI verification of a DER chain against the bundled roots; `host` is a
+// DNS name or IP to match (empty: none). Throws on failure.
+void tls_verify_chain(const std::vector<std::string>& chain, const std::string& host);
+// Verifies a server handshake signature by the leaf certificate's key.
+// TLS 1.2 (ServerKeyExchange) also allows PKCS #1 v1.5 and SHA-1 schemes.
+void tls_verify_signature(const std::string& leaf_der, unsigned scheme, std::string_view content,
+                          std::string_view sig, bool tls12);
 
 net::StreamPtr minitls_client(net::StreamPtr inner, const MiniTlsOptions& opt, net::Deadline dl);
 

@@ -444,7 +444,13 @@ OutboundPtr make_snell(const Opts& o, std::string& err) {
     }
     const std::string cf = o.str("client-fingerprint");
     if (ob->mode == "shadow-tls") ob->shadow_tls = parse_shadow_tls(obfs, cf);
-    else if (ob->mode == "restls") ob->restls = parse_restls(obfs, cf);
+    else if (ob->mode == "restls") {
+        ob->restls = parse_restls(obfs, cf);
+        if (const auto e = restls_check(ob->restls); !e.empty()) {
+            err = "snell " + ob->addr() + " initialize restls-plugin error: " + e;
+            return nullptr;
+        }
+    }
     else if (ob->mode == "jls") {
         ob->jls = parse_jls(obfs);
         if (const auto e = jls_check(ob->jls); !e.empty()) {

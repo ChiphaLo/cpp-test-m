@@ -455,8 +455,16 @@ OutboundPtr make_anytls(const Opts& o, std::string& err) {
     if (rs.valid() && (!rs.str("password").empty() || !rs.str("version-hint").empty() ||
                        !rs.str("restls-script").empty())) {
         ob->restls = parse_restls(rs, cf);
+        // vmess.StreamTLSConn: the outer TLS options apply to Restls.
         ob->restls.host = ob->tls.sni;
         ob->restls.skip_verify = ob->tls.skip_verify;
+        ob->restls.fingerprint = ob->tls.fingerprint;
+        ob->restls.name_cert_verify = o.str("name-cert-verify");
+        ob->restls.alpn = ob->tls.alpn;
+        if (const auto e = restls_check(ob->restls); !e.empty()) {
+            err = e;
+            return nullptr;
+        }
         modes.push_back("Restls");
         ob->security = "restls";
     }

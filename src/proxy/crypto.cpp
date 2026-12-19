@@ -703,6 +703,16 @@ Bytes blake3_hash(std::string_view data, std::size_t len) {
     return out;
 }
 
+Bytes blake3_keyed(std::string_view key, std::string_view data, std::size_t len) {
+    if (key.size() != BLAKE3_KEY_LEN) throw std::invalid_argument("blake3: key must be 32 bytes");
+    blake3_hasher h;
+    blake3_hasher_init_keyed(&h, reinterpret_cast<const std::uint8_t*>(key.data()));
+    blake3_hasher_update(&h, data.data(), data.size());
+    Bytes out(len, '\0');
+    blake3_hasher_finalize(&h, reinterpret_cast<std::uint8_t*>(out.data()), len);
+    return out;
+}
+
 std::uint32_t crc32(std::string_view d) {
     return static_cast<std::uint32_t>(::crc32(0L, u8(d), static_cast<uInt>(d.size())));
 }

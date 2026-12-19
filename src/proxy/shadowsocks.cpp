@@ -633,6 +633,10 @@ bool parse_plugin(const Opts& o, SsOutbound& ob, std::string& err) {
     if (plugin == "restls") {
         pc.mode = "restls";
         pc.restls = parse_restls(po, o.str("client-fingerprint"));
+        if (const auto e = restls_check(pc.restls); !e.empty()) {
+            err = "ss " + ob.addr() + " initialize restls-plugin error: " + e;
+            return false;
+        }
         return true;
     }
     if (plugin == "jls") {

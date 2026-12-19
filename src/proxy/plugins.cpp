@@ -513,6 +513,8 @@ RestlsOptions parse_restls(const Opts& po, const std::string& client_fingerprint
     o.script = po.str("restls-script");
     o.fingerprint = po.str("fingerprint");
     o.skip_verify = po.boolean("skip-cert-verify");
+    o.name_cert_verify = po.str("name-cert-verify");
+    o.force_tls12 = po.boolean("force-tls12");
     o.client_fingerprint = client_fingerprint;
     return o;
 }
@@ -556,7 +558,6 @@ KcptunOptions parse_kcptun(const Opts& po) {
     return o;
 }
 
-StreamPtr restls_client(StreamPtr, const RestlsOptions&, Deadline) { fail("restls: not implemented yet"); }
 std::string jls_check(const JlsOptions& o) {
     if (o.host.empty()) return "jls: server name is required";
     if (o.username.empty()) return "jls: username is required";
