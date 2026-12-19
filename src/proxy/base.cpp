@@ -219,6 +219,7 @@ public:
     void write_all(const void* buf, std::size_t n, Deadline dl) override { inner_->write_all(buf, n, dl); }
     void close() override { inner_->close(); }
     std::string remote_address() const override { return inner_->remote_address(); }
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
 
 private:
     StreamPtr inner_;

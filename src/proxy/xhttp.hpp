@@ -101,6 +101,10 @@ struct Endpoint {
     Version version = Version::H2;
 };
 
+struct ReuseConfig {
+    Range max_concurrency, max_connections, c_max_reuse_times, h_max_request_times, h_max_reusable_secs;
+};
+
 struct Plan {
     std::string mode;  // effective mode
     Config upload;
@@ -108,6 +112,7 @@ struct Plan {
     std::optional<Config> download_cfg;
     std::optional<Endpoint> down;
     Range max_each_post, min_interval;
+    std::optional<ReuseConfig> up_reuse, down_reuse;
 };
 
 // Parses `xhttp-opts` of a proxy map and checks it as mihomo's NewClient
@@ -115,7 +120,20 @@ struct Plan {
 // `server` and `port` are the dial target of the upload side.
 Plan parse_plan(const Opts& proxy, const std::string& server, std::uint16_t port, const TlsConfig& tls);
 
-// Dials a tunnel described by the plan.
+// One client per outbound. A configured transport can serve multiple
+// independently owned streams, with an independent pool for download-settings.
+class Client {
+public:
+    explicit Client(Plan plan);
+    ~Client();
+    StreamPtr dial(Deadline dl) const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// One-shot transport helper for callers that do not own a client.
 StreamPtr dial(const Plan& plan, Deadline dl);
 
 }  // namespace ms::proxy::xhttp

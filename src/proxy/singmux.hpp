@@ -3,9 +3,8 @@
 // one connection to sp.mux.sing-box.arpa:444 through the wrapped proxy and
 // carries streams with smux, yamux or HTTP/2 ("h2mux") framing.
 //
-// Each dial (and each UDP association) opens its own session, as the other
-// multiplexed protocols in this port do; sessions are not pooled across
-// dials, so max-connections, min-streams and max-streams are only parsed.
+// An outbound can pool these sessions when its carrier supports cooperative
+// reads. Unmarked carrier stacks use independent sessions.
 #pragma once
 
 #include <cstdint>
@@ -61,8 +60,18 @@ public:
     virtual void write(std::uint32_t id, const void* buf, std::size_t n, Deadline dl) = 0;
     // Ends one stream (smux FIN, yamux FIN, HTTP/2 RST_STREAM).
     virtual void close_stream(std::uint32_t id, Deadline dl) = 0;
-    void close() { carrier_->close(); }
-    std::string remote_address() const { return carrier_->remote_address(); }
+    virtual void close() { carrier_->close(); }
+    virtual std::string remote_address() const { return carrier_->remote_address(); }
+    virtual void interrupt(std::uint32_t) {}
+
+    // Driver API: these calls run exclusively on the session owner; the
+    // nonwaiting forms must not call pump, even when a window is exhausted.
+    virtual void pump(Deadline dl) = 0;
+    virtual std::optional<std::size_t> try_read(std::uint32_t id, void* buf, std::size_t n, Deadline dl) = 0;
+    virtual std::size_t try_write(std::uint32_t id, const void* buf, std::size_t n, Deadline dl) = 0;
+    virtual bool can_open() const = 0;
+    virtual bool alive() const = 0;
+    virtual bool can_pump() const { return true; }
 
 protected:
     StreamPtr carrier_;

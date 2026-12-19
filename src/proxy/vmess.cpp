@@ -193,6 +193,7 @@ private:
 
 class VmessStream final : public EarlyStream {
 public:
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
     VmessStream(StreamPtr inner, const std::string& uuid, Security security, const std::string& address,
                 V2Command command, Deadline dl, const Secrets& request, bool global_padding)
         : EarlyStream(std::move(inner)), udp_(command == V2Command::Udp), raw_(!udp_ && security == Security::None),

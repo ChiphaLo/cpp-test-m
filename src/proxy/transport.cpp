@@ -65,6 +65,7 @@ bool header_has_token(const std::string& value, const std::string& token) {
 
 class WsStream final : public net::Stream {
 public:
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
     WsStream(StreamPtr inner, WsOptions opt) : inner_(std::move(inner)), opt_(std::move(opt)) {}
 
     // Sends the upgrade request carrying `early` (already limited to
@@ -97,7 +98,10 @@ public:
         if (!has_ua) req += "User-Agent: Go-http-client/1.1\r\n";
         req += "Connection: Upgrade\r\nUpgrade: websocket\r\n";
         if (!opt_.v2ray_http_upgrade) {
-            req += "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + base64_encode(crypto::random_bytes(16)) + "\r\n";
+            const std::string key = base64_encode(crypto::random_bytes(16));
+            if (opt_.validate_server_accept)
+                expected_accept_ = base64_encode(crypto::sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+            req += "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n";
         }
         if (!ed.empty() && !opt_.early_data_header.empty()) req += opt_.early_data_header + ": " + ed + "\r\n";
         req += "\r\n";
@@ -178,6 +182,8 @@ private:
             std::string line = head.substr(0, head.find("\r\n"));
             fail("websocket: unexpected status: " + line);
         }
+        if (!expected_accept_.empty() && head_value(head, "Sec-WebSocket-Accept") != expected_accept_)
+            fail("websocket: invalid Sec-WebSocket-Accept");
         raw_ = std::move(rest);
         if (opt_.v2ray_http_upgrade) {
             pending_ = std::move(raw_);
@@ -267,6 +273,7 @@ private:
     bool response_pending_ = false;
     bool eof_ = false;
     bool closed_ = false;
+    std::string expected_accept_;
     std::string raw_;
     std::string pending_;
     std::size_t pos_ = 0;

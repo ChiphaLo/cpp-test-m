@@ -40,7 +40,7 @@ TEST(Tuic, ValidatesNodeOptionsBeforeDial) {
                             "uuid: not-a-uuid, password: secret", "token: t, password: p", "token: t, uuid: x",
                             "token: t, udp-relay-mode: other", "token: t, udp-relay-mode: []",
                             "token: t, congestion-controller: other", "token: t, ip: not-an-ip", "token: t, alpn: []",
-                            "token: t, udp-over-stream: []", "token: t, ech-opts: {enable: true}",
+                            "token: t, udp-over-stream: []", "token: t, ech-opts: {enable: true, config: '!!!'}",
                             "token: t, udp-over-stream-version: 3", "token: t, udp-over-stream-version: -1",
                             "token: t, udp-over-stream-version: 2x", "token: t, udp-over-stream-version: []",
                             "token: t, max-udp-relay-packet-size: 65536", "token: t, max-datagram-frame-size: 5",
@@ -51,6 +51,9 @@ TEST(Tuic, ValidatesNodeOptionsBeforeDial) {
         EXPECT_FALSE(proxy::make_outbound(node(bad), err));
         EXPECT_FALSE(err.empty());
     }
+
+    auto ech = proxy::make_outbound(node("token: t, ech-opts: {enable: true}"), err);
+    EXPECT_EQ(static_cast<bool>(ech), proxy::quic_ech_available()) << err;
 }
 
 struct PacketSession final : proxy::QuicSession {

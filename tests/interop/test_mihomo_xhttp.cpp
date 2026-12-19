@@ -1,6 +1,8 @@
 // XHTTP against mihomo's VLESS listener (transport/xhttp server): every mode
 // over h2 (TLS and h2c) and HTTP/1.1, the request camouflage placements,
 // obfuscated padding and download-settings.
+#include <future>
+
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -111,6 +113,181 @@ TEST(MihomoXhttp, DownloadSettingsHeaders) {
               true});
 }
 
+// Transparent loopback tap: count actual TCP carriers at the XHTTP endpoint,
+// not VLESS sessions or requests. It can observe each direction separately
+// when download-settings points to a different port on the same server.
+class TcpTap {
+public:
+    explicit TcpTap(std::uint16_t target) : listener_([this, target](ms::net::Stream& client) {
+        ++accepts;
+        ++active;
+        try {
+            const auto fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) throw std::runtime_error("XHTTP test tap socket");
+            testsupport::FdStream remote(fd);
+            sockaddr_in to{};
+            to.sin_family = AF_INET;
+            to.sin_port = htons(target);
+            to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to) != 0)
+                throw std::runtime_error("XHTTP test tap connect");
+            std::atomic<bool> done{false};
+            auto forward = [&done](ms::net::Stream& src, ms::net::Stream& dst) {
+                char data[16384];
+                try {
+                    while (!done) {
+                        std::size_t n = 0;
+                        try {
+                            n = src.read_some(data, sizeof data, ms::net::after_ms(50));
+                        } catch (const ms::net::NetError& e) {
+                            if (e.timeout()) continue;
+                            throw;
+                        }
+                        if (!n) break;
+                        dst.write_all(data, n, ms::net::after_ms(1000));
+                    }
+                } catch (...) {
+                }
+                done = true;
+            };
+            std::thread up([&] { forward(client, remote); });
+            forward(remote, client);
+            up.join();
+        } catch (...) {
+        }
+        --active;
+    }) {}
+
+    std::uint16_t port() const { return listener_.port(); }
+    bool wait_closed() const {
+        for (int i = 0; active > 0 && i < 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return active == 0;
+    }
+
+    std::atomic<unsigned> accepts{0}, active{0};
+
+private:
+    testsupport::TestServer listener_;
+};
+
+ms::proxy::OutboundPtr xhttp_out(const std::string& tls, const std::string& cfg, std::uint16_t port) {
+    std::string err;
+    auto relay = ms::proxy::make_outbound(
+        YAML::Load(interop::replace_all(out(tls, cfg), "{PORT}", std::to_string(port))), err);
+    EXPECT_TRUE(relay) << err;
+    return relay;
+}
+
+void echo_on(ms::net::Stream& s, std::string_view msg) {
+    auto dl = ms::net::after_ms(5000);
+    s.write_all(msg.data(), msg.size(), dl);
+    std::string got(msg.size(), '\0');
+    s.read_exact(got.data(), got.size(), dl);
+    EXPECT_EQ(got, msg);
+}
+
+TEST(MihomoXhttp, XmuxH2ReuseLimitAndClose) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    interop::MihomoServer server({interop::replace_all(in(kPlainIn, "path: /x"), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    TcpTap tcp(port);
+    auto ob = xhttp_out("", "path: /x, mode: stream-one, reuse-settings: {c-max-reuse-times: 1}", tcp.port());
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    auto first = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+    echo_on(*first, "first");
+    first->close();
+    EXPECT_EQ(tcp.accepts.load(), 1u);
+    ASSERT_EQ(tcp.active.load(), 1u);
+    auto second = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+    echo_on(*second, "second");
+    second->close();
+    EXPECT_EQ(tcp.accepts.load(), 1u);
+    EXPECT_TRUE(tcp.wait_closed()) << "exhausted carrier was not retired";
+
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    EXPECT_EQ(tcp.accepts.load(), 2u);
+    ob.reset();
+    EXPECT_TRUE(tcp.wait_closed()) << "outbound did not close its idle carrier";
+}
+
+TEST(MihomoXhttp, XmuxH2MultiplexesBeforeConcurrencyLimit) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    interop::MihomoServer server({interop::replace_all(in(kTlsIn, "path: /x"), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    TcpTap tcp(port);
+    auto ob = xhttp_out(kTlsOut, "path: /x, mode: stream-one, reuse-settings: {max-connections: 1, max-concurrency: 2}",
+                        tcp.port());
+    ASSERT_TRUE(ob);
+    auto target = interop::echo_server();
+    auto first = ob->dial("127.0.0.1", target->port(), ms::net::after_ms(5000));
+    auto pending = std::async(std::launch::async, [&] {
+        char c = 0;
+        first->read_exact(&c, 1, ms::net::after_ms(5000));
+        return c;
+    });
+    auto second = ob->dial("127.0.0.1", target->port(), ms::net::after_ms(5000));
+    echo_on(*second, "second");
+    EXPECT_EQ(tcp.accepts.load(), 1u);
+    auto third = ob->dial("127.0.0.1", target->port(), ms::net::after_ms(5000));
+    echo_on(*third, "third");
+    EXPECT_EQ(tcp.accepts.load(), 2u);
+    first->write_all("!", 1, ms::net::after_ms(2000));
+    EXPECT_EQ(pending.get(), '!');
+    first->close();
+    second->close();
+    third->close();
+    ob.reset();
+    ASSERT_TRUE(tcp.wait_closed());
+
+    // max-connections grows a target pool even if its first transport has
+    // spare capacity. It then reuses entries instead of opening a third.
+    ob = xhttp_out(kTlsOut, "path: /x, mode: stream-one, reuse-settings: {max-connections: 2}", tcp.port());
+    ASSERT_TRUE(ob);
+    for (int i = 0; i < 3; ++i) interop::check_tcp_echo(*ob, target->port(), 64);
+    EXPECT_EQ(tcp.accepts.load(), 4u);
+}
+
+TEST(MihomoXhttp, XmuxSplitH1UploadAndH2DownloadBudgets) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    interop::MihomoServer server({interop::replace_all(in(kPlainIn, "path: /x"), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    TcpTap up(port), down(port);
+    auto ob = xhttp_out(", alpn: [http/1.1]", "path: /x, mode: packet-up, sc-max-each-post-bytes: '64', "
+                        "reuse-settings: {h-max-request-times: 2}, download-settings: {alpn: [h2], port: " +
+                        std::to_string(down.port()) + ", reuse-settings: {h-max-request-times: 1}}", up.port());
+    ASSERT_TRUE(ob);
+    auto target = interop::echo_server();
+    for (unsigned i = 1; i <= 3; ++i) {
+        interop::check_tcp_echo(*ob, target->port(), 192);
+        EXPECT_EQ(up.accepts.load(), i <= 2 ? 1u : 2u);
+        EXPECT_EQ(down.accepts.load(), i);
+        EXPECT_TRUE(down.wait_closed());
+    }
+    ob.reset();
+    EXPECT_TRUE(up.wait_closed());
+}
+
+TEST(MihomoXhttp, XmuxRotatesAfterReusableLifetime) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto port = interop::free_port();
+    interop::MihomoServer server({interop::replace_all(in(kPlainIn, "path: /x"), "{PORT}", std::to_string(port))});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    TcpTap tcp(port);
+    auto ob = xhttp_out("", "path: /x, mode: stream-one, reuse-settings: {h-max-reusable-secs: 1}", tcp.port());
+    ASSERT_TRUE(ob);
+    auto echo = interop::echo_server();
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    interop::check_tcp_echo(*ob, echo->port(), 64);
+    EXPECT_EQ(tcp.accepts.load(), 2u);
+    ob.reset();
+    EXPECT_TRUE(tcp.wait_closed());
+}
+
 #ifdef MIAOSPEED_HAVE_QUIC
 // HTTP/3: tests/interop/xhttph3server (scripts/build_xhttph3server.sh) serves
 // mihomo's XHTTP handler over HTTP/3 and relays to a plain VLESS listener.
@@ -173,7 +350,7 @@ private:
 };
 
 // `server_cfg` is xhttp.Config as JSON; `client_cfg` the xhttp-opts body.
-void run_h3(const std::string& server_cfg, const std::string& client_cfg, bool udp) {
+void run_h3(const std::string& server_cfg, const std::string& client_cfg, bool udp, bool reuse = false) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     if (!h3_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_XHTTPH3 not set";
     std::string vless_port;
@@ -194,8 +371,36 @@ void run_h3(const std::string& server_cfg, const std::string& client_cfg, bool u
     ASSERT_TRUE(ob) << err;
     auto echo = interop::echo_server();
     try {
-        interop::check_tcp_echo(*ob, echo->port(), 300000);
-        if (udp) {
+        if (reuse) {
+            auto carriers = [&](std::string_view event) {
+                const auto log = h3.log_text();
+                unsigned count = 0;
+                for (std::size_t p = 0; (p = log.find(event, p)) != std::string::npos; ++p) ++count;
+                return count;
+            };
+            auto wait_closed = [&](unsigned expected) {
+                for (int i = 0; carriers(" QUIC CLOSE") < expected && i < 100; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                return carriers(" QUIC CLOSE") == expected;
+            };
+            auto first = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+            echo_on(*first, "first");
+            EXPECT_EQ(carriers(" QUIC ACCEPT"), 1u) << h3.log_text();
+            auto second = ob->dial("127.0.0.1", echo->port(), ms::net::after_ms(5000));
+            echo_on(*second, "second");
+            EXPECT_EQ(carriers(" QUIC ACCEPT"), 1u) << h3.log_text();
+            interop::check_tcp_echo(*ob, echo->port(), 4096);
+            EXPECT_EQ(carriers(" QUIC ACCEPT"), 2u) << h3.log_text();
+            echo_on(*first, "not retired while still leased");
+            first->close();
+            second->close();
+            EXPECT_TRUE(wait_closed(1)) << h3.log_text();
+            ob.reset();
+            EXPECT_TRUE(wait_closed(2)) << h3.log_text();
+        } else {
+            interop::check_tcp_echo(*ob, echo->port(), 300000);
+        }
+        if (udp && ob) {
             interop::UdpEcho uecho;
             interop::check_udp_echo(*ob, uecho.port());
         }
@@ -212,6 +417,10 @@ TEST(MihomoXhttpH3, StreamOne) { run_h3(R"({"Path":"/x"})", "path: /x, mode: str
 TEST(MihomoXhttpH3, StreamUp) { run_h3(R"({"Path":"/x"})", "path: /x, mode: stream-up", true); }
 
 TEST(MihomoXhttpH3, PacketUp) { run_h3(R"({"Path":"/x"})", "path: /x, mode: packet-up", true); }
+
+TEST(MihomoXhttpH3, XmuxReusesActualQuicConnection) {
+    run_h3(R"({"Path":"/x"})", "path: /x, mode: packet-up, reuse-settings: {c-max-reuse-times: 1}", false, true);
+}
 
 TEST(MihomoXhttpH3, PlacementsAndObfsPadding) {
     run_h3(R"({"Path":"/x","SessionPlacement":"header","SeqPlacement":"query","UplinkDataPlacement":"header",)"

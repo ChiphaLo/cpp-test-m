@@ -1,4 +1,5 @@
 #include "proxy/hysteria2.hpp"
+#include "proxy/hysteria2_realm.hpp"
 
 #include <nghttp2/nghttp2.h>
 #include <openssl/core_names.h>
@@ -479,7 +480,10 @@ public:
         if (password_.empty() || password_.size() > 8192 ||
             password_.find_first_of("\r\n\0", 0, 3) != std::string::npos)
             fail("hysteria2: invalid password");
-        if (o.sub("realm-opts").boolean("enable")) fail("hysteria2: realms are unsupported");
+        if (o.sub("realm-opts").boolean("enable")) {
+            if (!o.str("ports").empty()) fail("hysteria2: realm and port hopping are mutually exclusive");
+            realm_.emplace(o.sub("realm-opts"));
+        }
         if (!o.str("ports").empty()) {
             quic_.hopping = std::make_shared<QuicPorts>(hy2::parse_ports(o.str("ports"), o.str("hop-interval")));
             port = quic_.hopping->ports.front();
@@ -521,6 +525,8 @@ public:
 private:
     hy2::Connection connect(Deadline dl) const {
         if (timeout_) dl = std::min(dl, net::Clock::now() + std::chrono::seconds(timeout_));
+        if (realm_)
+            return {quic_connect(realm_->connect(opts_, dl), opts_, quic_, dl), password_, down_, dl, up_};
         return {quic_connect(opts_, quic_, dl), password_, down_, dl, up_};
     }
     Opts opts_;
@@ -529,6 +535,7 @@ private:
     std::size_t mtu_;
     unsigned timeout_;
     QuicOptions quic_;
+    std::optional<hy2::Realm> realm_;
 };
 
 }  // namespace

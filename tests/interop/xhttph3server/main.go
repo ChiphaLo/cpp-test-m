@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -85,6 +86,18 @@ func main() {
 	}
 	fmt.Printf("LISTEN %d\n", ln.Addr().(*net.UDPAddr).Port)
 	os.Stdout.Sync()
-	srv := &http3.Server{Handler: handler, TLSConfig: tlsConf}
+	srv := &http3.Server{
+		Handler:   handler,
+		TLSConfig: tlsConf,
+		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+			peer := c.RemoteAddr().String()
+			log.Printf("QUIC ACCEPT %s", peer)
+			go func() {
+				<-ctx.Done()
+				log.Printf("QUIC CLOSE %s", peer)
+			}()
+			return ctx
+		},
+	}
 	log.Fatal(srv.ServeListener(ln))
 }

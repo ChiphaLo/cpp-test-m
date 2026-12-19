@@ -208,7 +208,13 @@ TEST(SudokuOptions, Parse) {
     EXPECT_TRUE(has(build("custom-table: xxxxxxxx"), "custom table"));
     EXPECT_TRUE(has(build("path-root: 'a/b'"), "path-root"));
     EXPECT_TRUE(has(build("multiplex: sometimes"), "multiplex"));
-    EXPECT_TRUE(has(build("http-mask-mode: poll"), "not supported"));
+    EXPECT_EQ(build("http-mask-mode: stream"), "ok");
+    EXPECT_EQ(build("http-mask-mode: poll, http-mask-tls: true, http-mask-host: edge.example"), "ok");
+    EXPECT_EQ(build("httpmask: {mode: ws, path-root: edge}"), "ok");
+    EXPECT_EQ(build("http-mask-mode: auto"), "ok");
+    EXPECT_EQ(build("multiplex: on, http-mask: false"), "ok");
+    EXPECT_EQ(build("httpmask: {mode: poll, multiplex: on}"), "ok");
+    EXPECT_TRUE(has(build("http-mask-mode: h3"), "invalid http-mask-mode"));
     std::string err;
     EXPECT_FALSE(ms::proxy::make_outbound(YAML::Load("{name: s, type: sudoku, server: a, port: 1}"), err));
     EXPECT_TRUE(has(err, "key"));

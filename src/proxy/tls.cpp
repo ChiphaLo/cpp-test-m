@@ -65,6 +65,22 @@ RealityConfig parse_reality(const Opts& r) {
 
 }  // namespace
 
+EchConfig parse_ech_config(const Opts& o) {
+    const Opts e = o.sub("ech-opts");
+    EchConfig result;
+    if (!e.boolean("enable")) return result;
+    result.enabled = true;
+    const std::string cfg = e.str("config");
+    if (!cfg.empty()) {
+        result.config_list = base64_decode_any(cfg);
+        if (result.config_list.empty()) fail("ECH: config is not valid base64");
+        // Rejects a malformed list now rather than at every dial.
+        if (!pick_ech_config(result.config_list)) fail("ECH: the ECHConfigList contains no supported config");
+    }
+    result.query_server_name = e.str("query-server-name");
+    return result;
+}
+
 TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_key) {
     TlsConfig c;
     c.enabled = o.boolean("tls");
@@ -75,18 +91,7 @@ TlsConfig parse_tls(const Opts& o, const std::string& server, const char* sni_ke
     c.skip_verify = o.boolean("skip-cert-verify");
     c.fingerprint = o.str("fingerprint");
     c.client_fingerprint = o.str("client-fingerprint");
-    const Opts e = o.sub("ech-opts");
-    if (e.valid() && e.boolean("enable")) {
-        c.ech.enabled = true;
-        const std::string cfg = e.str("config");
-        if (!cfg.empty()) {
-            c.ech.config_list = base64_decode_any(cfg);
-            if (c.ech.config_list.empty()) fail("ECH: config is not valid base64");
-            // Rejects a malformed list now rather than at every dial.
-            if (!pick_ech_config(c.ech.config_list)) fail("ECH: the ECHConfigList contains no supported config");
-        }
-        c.ech.query_server_name = e.str("query-server-name");
-    }
+    c.ech = parse_ech_config(o);
     if (o.valid() && o.node()["reality-opts"].IsDefined()) {
         c.reality = parse_reality(o.sub("reality-opts"));
         if (!valid_server_name(c.sni)) fail("REALITY: servername must be a DNS name");
@@ -168,13 +173,16 @@ StreamPtr ech_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     m.alpn = cfg.alpn;
     m.verify = !cfg.skip_verify;
     m.pin_sha256 = cfg.fingerprint;
-    m.ech_config_list = cfg.ech.config_list;
-    if (m.ech_config_list.empty())
-        m.ech_config_list = resolve_ech(cfg.ech.query_server_name.empty() ? cfg.sni : cfg.ech.query_server_name);
+    m.ech_config_list = ech_config_list(cfg.ech, cfg.sni);
     return minitls_client(std::move(s), m, dl);
 }
 
 }  // namespace
+
+std::string ech_config_list(const EchConfig& ech, const std::string& sni) {
+    if (!ech.config_list.empty()) return ech.config_list;
+    return resolve_ech(ech.query_server_name.empty() ? sni : ech.query_server_name);
+}
 
 StreamPtr tls_handshake(StreamPtr s, const TlsConfig& cfg, Deadline dl) {
     if (cfg.security) return tls_security_handshake(std::move(s), cfg, dl);

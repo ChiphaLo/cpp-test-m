@@ -75,7 +75,8 @@ std::string gunzip(const std::string& in, std::size_t limit = 64u << 20);
 // (used by the speed test).
 class HttpConnection {
 public:
-    explicit HttpConnection(StreamPtr s) : s_(std::move(s)) {}
+    explicit HttpConnection(StreamPtr s, bool capture_trailers = false)
+        : s_(std::move(s)), capture_trailers_(capture_trailers) {}
 
     void write_request(const std::string& method, const Url& u, const HeaderList& headers, const std::string& body,
                        Deadline dl, bool chunked_body = false);
@@ -85,6 +86,7 @@ public:
     // Reads up to n body bytes; 0 = end of body.
     std::size_t read_body(void* buf, std::size_t n, Deadline dl);
     std::string read_body_all(Deadline dl, std::size_t limit = 64u << 20);
+    std::string trailer(const std::string& name) const;
     // Writes one chunk of a chunked request body ("" terminates).
     void write_chunk(const void* data, std::size_t n, Deadline dl);
 
@@ -103,6 +105,9 @@ private:
     enum class Framing { Length, Chunked, Close, None } framing_ = Framing::None;
     std::uint64_t remaining_ = 0;
     bool chunk_done_ = false;
+    bool reading_trailers_ = false;
+    bool capture_trailers_ = false;
+    HeaderList trailers_;
 };
 
 // Opens a connection to the URL's host (TLS for https), honouring sni.

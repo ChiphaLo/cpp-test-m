@@ -195,6 +195,7 @@ public:
 
     void close() override { inner_->close(); }
     std::string remote_address() const override { return inner_->remote_address(); }
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
 
 private:
     std::size_t max_chunk() const { return m_.kind == Kind::Aead2022 ? 0xFFFF : 0x3FFF; }
@@ -334,6 +335,7 @@ public:
     }
     void close() override { inner_->close(); }
     std::string remote_address() const override { return inner_->remote_address(); }
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
 
 private:
     StreamPtr inner_;
@@ -345,6 +347,7 @@ private:
 // "none": the address goes in front of the first write.
 class PlainStream final : public EarlyStream {
 public:
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
     PlainStream(StreamPtr inner, std::string header) : EarlyStream(std::move(inner)), header_(std::move(header)) {}
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
         if (!header_.empty()) {

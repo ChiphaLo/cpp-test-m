@@ -2,9 +2,11 @@
 
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 
 #include <boost/asio.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 namespace ms::net {
@@ -13,6 +15,16 @@ namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
 using boost::system::error_code;
+
+namespace {
+thread_local const std::function<void()>* read_cooperation = nullptr;
+}
+
+ReadCooperation::ReadCooperation(std::function<void()> callback)
+    : callback_(std::move(callback)), previous_(read_cooperation) {
+    read_cooperation = callback_ ? &callback_ : nullptr;
+}
+ReadCooperation::~ReadCooperation() { read_cooperation = previous_; }
 
 void Stream::read_exact(void* buf, std::size_t n, Deadline dl) {
     auto* p = static_cast<char*>(buf);
@@ -155,6 +167,22 @@ public:
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
         if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "read: interrupted");
+        if (const auto* cooperate = read_cooperation) {
+            // No Asio operation is outstanding during callback, so the
+            // same owner may write, including through TLS and framed layers.
+            for (;;) {
+                {
+                    ReadCooperation disable({});
+                    (*cooperate)();
+                }
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dl - Clock::now()).count();
+                if (ms <= 0) throw NetError(NetError::Kind::Timeout, "read: i/o timeout");
+                pollfd p{sock_.native_handle(), POLLIN, 0};
+                const int ready = ::poll(&p, 1, static_cast<int>(std::min<std::int64_t>(ms, 10)));
+                if (ready > 0) break;
+                if (ready < 0 && errno != EINTR) throw NetError(NetError::Kind::Other, "read: poll failed");
+            }
+        }
         error_code rec = asio::error::would_block;
         std::size_t got = 0;
         sock_.async_read_some(asio::buffer(buf, n), [&](const error_code& e, std::size_t k) {
@@ -192,6 +220,7 @@ public:
     }
 
     std::string remote_address() const override { return remote_; }
+    bool cooperative_reads() const override { return true; }
 
     // The handler runs on the thread that runs ioc_, so it sees reading_ as
     // that thread left it; a write in progress is never cancelled.

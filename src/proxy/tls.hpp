@@ -23,6 +23,10 @@ struct EchConfig {
     std::string query_server_name;  // HTTPS record to read when config_list is empty
 };
 
+EchConfig parse_ech_config(const Opts& o);
+// Returns the configured list or fetches it from the HTTPS DNS record.
+std::string ech_config_list(const EchConfig& ech, const std::string& sni);
+
 // mihomo's TLS replacements (shadow-tls-opts, restls-opts, jls-opts),
 // defined in plugins.hpp.
 struct TlsSecurity;

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -51,6 +52,11 @@ public:
     // read, end early with a Timeout error ("interrupted") instead of data.
     // Streams that cannot do this ignore it.
     virtual void interrupt() {}
+    // Opt-in for an I/O owner that services writes on the same thread while
+    // a read is waiting at its innermost transport. It is not a promise of
+    // thread safety. Only forward this through layers whose write path can
+    // run while a read has suspended at the transport boundary.
+    virtual bool cooperative_reads() const { return false; }
 
     void write_all(const std::string& s, Deadline dl) { write_all(s.data(), s.size(), dl); }
     // Reads exactly n bytes or throws.
@@ -60,6 +66,21 @@ public:
     std::string read_all(Deadline dl, std::size_t limit = SIZE_MAX, bool timeout_ok = false);
 };
 using StreamPtr = std::unique_ptr<Stream>;
+
+// Invokes callback at cooperative transport wait points without unwinding
+// a read that may already have consumed part of an authenticated record.
+// The callback runs on the reading thread, with recursive dispatch disabled.
+class ReadCooperation {
+public:
+    explicit ReadCooperation(std::function<void()> callback);
+    ~ReadCooperation();
+    ReadCooperation(const ReadCooperation&) = delete;
+    ReadCooperation& operator=(const ReadCooperation&) = delete;
+
+private:
+    std::function<void()> callback_;
+    const std::function<void()>* previous_;
+};
 
 struct Endpoint {
     std::string host;

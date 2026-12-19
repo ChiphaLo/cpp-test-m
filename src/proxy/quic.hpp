@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "proxy/base.hpp"
+#include "proxy/tls.hpp"
 
 namespace ms::proxy {
 
@@ -25,11 +26,16 @@ public:
     virtual std::string decode(std::string_view datagram, const net::Endpoint& from) = 0;
 };
 
+struct QuicClientIdentity;
+
 struct QuicOptions {
     explicit QuicOptions(const Opts& o);
     std::vector<std::string> alpn{"h3"};
     std::string congestion = "cubic";
     std::string pin;
+    std::string verify_name;
+    std::shared_ptr<const QuicClientIdentity> identity;
+    EchConfig ech;
     bool disable_sni = false;
     std::shared_ptr<const QuicPorts> hopping;
     // Advertised max_datagram_frame_size. Hysteria v1 servers (quic-go
@@ -58,6 +64,7 @@ struct QuicOptions {
 };
 
 unsigned quic_uint_option(const Opts& o, const char* key);
+bool quic_ech_available();
 
 class QuicSession {
 public:
@@ -104,5 +111,7 @@ public:
 // packet association so that independent callers do not share deadlines.
 using QuicPtr = std::shared_ptr<QuicSession>;
 QuicPtr quic_connect(const Opts& o, const QuicOptions& options, Deadline dl);
+// Starts QUIC on the socket already used to discover and punch a Realm peer.
+QuicPtr quic_connect(UdpTarget udp, const Opts& o, const QuicOptions& options, Deadline dl);
 
 }  // namespace ms::proxy

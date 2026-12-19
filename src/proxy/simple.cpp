@@ -191,6 +191,7 @@ private:
 // Sends the trojan request header together with the first payload.
 class TrojanStream final : public EarlyStream {
 public:
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
     TrojanStream(StreamPtr inner, std::string header) : EarlyStream(std::move(inner)), header_(std::move(header)) {}
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
         flush(dl);

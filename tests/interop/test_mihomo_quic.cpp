@@ -93,6 +93,65 @@ TEST(MihomoHysteria2, Salamander) { run_quic(QuicMode::Hysteria2Salamander); }
 TEST(MihomoHysteria2, Gecko) { run_quic(QuicMode::Hysteria2Gecko); }
 TEST(MihomoTuic, V4Native) { run_quic(QuicMode::TuicV4Native); }
 
+TEST(MihomoHysteria2, VerifiesClientIdentity) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    interop::QuicCase test(QuicMode::Hysteria2);
+    test.listener.pop_back();
+    test.listener += ", client-auth-cert: {CERT}}";
+    interop::MihomoServer server({test.listener});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    auto node = YAML::Load(test.proxy);
+    expect_rejected(node);  // Password alone is not sufficient.
+
+    node["certificate"] = interop::kCert;
+    node["private-key"] = interop::kKey;
+    std::string err;
+    auto ob = ms::proxy::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    auto echo = interop::echo_server();
+    ASSERT_NO_FATAL_FAILURE(interop::check_tcp_echo(*ob, echo->port(), 32768));
+
+    node["name-cert-verify"] = "example.com";
+    // The explicit verification name re-enables trust-chain verification,
+    // so the server's self-signed certificate is rejected.
+    expect_rejected(node, "certificate verification failed");
+}
+
+TEST(MihomoHysteria2, RealmControllerAndPunch) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    testsupport::StunServer stun;
+    const auto realm_port = std::to_string(interop::free_port());
+    const std::string controller = "{name: control, type: hysteria2-realm, listen: 127.0.0.1, port: " +
+        realm_port + ", token: realm-secret}";
+    const std::string options = "{enable: true, server-url: 'http://127.0.0.1:" + realm_port +
+        "', token: realm-secret, realm-id: local-interop, stun-servers: ['127.0.0.1:" + std::to_string(stun.port()) +
+        "']}";
+    interop::QuicCase test(QuicMode::Hysteria2);
+    test.listener.pop_back();
+    test.listener += ", realm-opts: " + options + "}";
+    interop::MihomoServer server({controller, test.listener});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    auto node = YAML::Load(test.proxy);
+    node["port"] = 1;  // QUIC must use the punched endpoint, not this port.
+    node["ip-version"] = "ipv4";
+    node["realm-opts"] = YAML::Load(options);
+    std::string err;
+    auto ob = ms::proxy::make_outbound(node, err);
+    ASSERT_TRUE(ob) << err;
+    auto echo = interop::echo_server();
+    try {
+        ASSERT_NO_FATAL_FAILURE(interop::check_tcp_echo(*ob, echo->port(), 32768));
+        ASSERT_NO_FATAL_FAILURE(check_udp(*ob));
+    } catch (const std::exception& e) {
+        FAIL() << e.what() << '\n' << server.log_text();
+    }
+    node["realm-opts"]["token"] = "invalid-token";
+    expect_rejected(node, "controller returned HTTP 401");
+    node["ports"] = "443,8443";
+    EXPECT_FALSE(ms::proxy::make_outbound(node, err));
+    EXPECT_NE(err.find("mutually exclusive"), std::string::npos);
+}
+
 // sing-mux wraps any outbound: one h2mux session per dial over a Hysteria2
 // stream, with UDP inside the mux instead of QUIC datagrams.
 TEST(MihomoHysteria2, SingMuxH2muxPadding) {

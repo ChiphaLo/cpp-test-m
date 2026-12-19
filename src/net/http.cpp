@@ -392,6 +392,8 @@ bool HttpConnection::read_head(HttpResponse& resp, Deadline dl, bool head_reques
     }
     remaining_ = 0;
     chunk_done_ = false;
+    reading_trailers_ = false;
+    trailers_.clear();
     const std::string te = resp.header("Transfer-Encoding");
     const std::string cl = resp.header("Content-Length");
     if (head_request || resp.status_code == 204 || resp.status_code == 304) {
@@ -427,7 +429,7 @@ std::size_t HttpConnection::read_body(void* out, std::size_t n, Deadline dl) {
         }
         case Framing::Chunked: {
             if (chunk_done_) return 0;
-            if (remaining_ == 0) {
+            if (remaining_ == 0 && !reading_trailers_) {
                 std::string line = read_line(dl);
                 if (line.empty()) line = read_line(dl);  // CRLF after previous chunk
                 auto semi = line.find(';');
@@ -435,16 +437,22 @@ std::size_t HttpConnection::read_body(void* out, std::size_t n, Deadline dl) {
                 std::uint64_t size = 0;
                 auto r = std::from_chars(hex.data(), hex.data() + hex.size(), size, 16);
                 if (r.ec != std::errc()) throw NetError(NetError::Kind::Protocol, "http: bad chunk size");
-                if (size == 0) {
-                    // trailers
-                    for (;;) {
-                        std::string t = read_line(dl);
-                        if (t.empty()) break;
-                    }
-                    chunk_done_ = true;
-                    return 0;
-                }
+                reading_trailers_ = size == 0;
                 remaining_ = size;
+            }
+            if (reading_trailers_) {
+                for (;;) {
+                    std::string t = read_line(dl);
+                    if (t.empty()) break;
+                    if (!capture_trailers_) continue;
+                    auto colon = t.find(':');
+                    if (colon == std::string::npos) continue;
+                    if (trailers_.size() >= 64) throw NetError(NetError::Kind::Protocol, "http: too many trailers");
+                    trailers_.emplace_back(canonical_header_key(trim(t.substr(0, colon))), trim(t.substr(colon + 1)));
+                }
+                reading_trailers_ = false;
+                chunk_done_ = true;
+                return 0;
             }
             std::size_t k = take(static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, SIZE_MAX)));
             if (k == 0) throw NetError(NetError::Kind::Closed, "http: unexpected EOF in chunk");
@@ -465,6 +473,12 @@ std::string HttpConnection::read_body_all(Deadline dl, std::size_t limit) {
         if (out.size() > limit) throw NetError(NetError::Kind::Protocol, "http: body too large");
     }
     return out;
+}
+
+std::string HttpConnection::trailer(const std::string& name) const {
+    for (const auto& [key, value] : trailers_)
+        if (iequals(key, name)) return value;
+    return {};
 }
 
 // --------------------------------------------------------------- requests --

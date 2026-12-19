@@ -187,6 +187,7 @@ public:
     }
 
     std::string remote_address() const override { return inner_ ? inner_->remote_address() : std::string(); }
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
 
     std::string negotiated_alpn() const override {
         const unsigned char* p = nullptr;

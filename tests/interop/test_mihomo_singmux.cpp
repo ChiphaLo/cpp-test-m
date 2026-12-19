@@ -3,6 +3,7 @@
 // padding mode is crossed with a TCP echo and a UDP echo through the mux.
 #include "mihomo_harness.hpp"
 
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -31,6 +32,88 @@ TEST_P(MihomoSingMux, ShadowsocksTcpAndUdp) {
     const std::string in = kSsIn + (padding ? ", mux-option: {padding: true}}" : "}");
     // `udp` stays off on both sides: the mux session carries the packets.
     run_case({std::string("ss-") + protocol, in, kSsOut + mux(protocol, padding) + "}", true, 2 << 20});
+}
+
+std::vector<std::string> mux_tcp_peers(const std::string& log, std::uint16_t port) {
+    const auto target = " --> 127.0.0.1:" + std::to_string(port) + " ";
+    constexpr std::string_view prefix = "[TCP] 127.0.0.1:";
+    std::vector<std::string> peers;
+    std::istringstream lines(log);
+    for (std::string line; std::getline(lines, line);) {
+        auto pos = line.find(prefix);
+        if (pos != std::string::npos && line.find(target, pos) != std::string::npos) {
+            pos += prefix.size();
+            peers.push_back(line.substr(pos, line.find_first_not_of("0123456789", pos) - pos));
+        }
+    }
+    return peers;
+}
+
+void ping_mux_stream(ms::net::Stream& s, const std::string& msg, ms::net::Deadline dl) {
+    s.write_all(msg, dl);
+    std::string got(msg.size(), '\0');
+    s.read_exact(got.data(), got.size(), dl);
+    EXPECT_EQ(got, msg);
+}
+
+TEST_P(MihomoSingMux, SharedCarrierProgressAndIsolation) {
+    if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
+    const auto [protocol, padding] = GetParam();
+    const auto port = std::to_string(interop::free_port());
+    const auto listener = kSsIn + (padding ? ", mux-option: {padding: true}}" : "}");
+    interop::MihomoServer server({interop::replace_all(listener, "{PORT}", port)});
+    ASSERT_TRUE(server.ready()) << server.log_text();
+    std::string err;
+    auto outbound = ms::proxy::make_outbound(YAML::Load(interop::replace_all(
+        kSsOut + mux(protocol, padding, ", max-connections: 1") + "}", "{PORT}", port)), err);
+    ASSERT_TRUE(outbound) << err;
+    auto echo = interop::echo_server();
+    try {
+        auto quiet = outbound->dial("127.0.0.1", echo->port(), ms::net::after_ms(3000));
+        ping_mux_stream(*quiet, "quiet", ms::net::after_ms(3000));
+        std::promise<void> started;
+        auto waiting = std::async(std::launch::async, [&] {
+            started.set_value();
+            char byte;
+            try {
+                quiet->read_some(&byte, 1, ms::net::after_ms(3000));
+            } catch (const ms::net::NetError& e) {
+                return std::string(e.what());
+            }
+            return std::string{};
+        });
+        started.get_future().wait();
+        EXPECT_EQ(waiting.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+        const auto fast = ms::net::after_ms(1000);
+        auto sibling = outbound->dial("127.0.0.1", echo->port(), fast);
+        ping_mux_stream(*sibling, "another stream progresses", fast);
+        quiet->interrupt();
+        EXPECT_NE(waiting.get().find("interrupted"), std::string::npos);
+        quiet->close();
+
+        auto refused = outbound->dial("127.0.0.1", interop::free_port(), ms::net::after_ms(3000));
+        try {
+            refused->write_all("x", ms::net::after_ms(500));
+            char byte;
+            EXPECT_EQ(refused->read_some(&byte, 1, ms::net::after_ms(250)), 0u);
+        } catch (const ms::net::NetError& e) {
+            // Mihomo may retry the refused TCP target before sending EOF.
+            EXPECT_TRUE(e.timeout() || e.kind() == ms::net::NetError::Kind::Closed ||
+                        e.kind() == ms::net::NetError::Kind::Protocol) << e.what();
+        }
+        refused->close();
+        interop::UdpEcho udp;
+        interop::check_udp_echo(*outbound, udp.port());
+        ping_mux_stream(*sibling, "survived", ms::net::after_ms(3000));
+
+        // Both echo streams in the listener's stream log came
+        // from the same TCP source port: not just two separate mux sessions.
+        const auto peers = mux_tcp_peers(server.log_text(), echo->port());
+        ASSERT_EQ(peers.size(), 2u) << server.log_text();
+        EXPECT_EQ(peers[0], peers[1]) << server.log_text();
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what() << "\n" << server.log_text();
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Protocols, MihomoSingMux,
@@ -86,6 +169,25 @@ void with_server(const std::string& listener, const std::string& proxy, F&& body
     auto ob = ms::proxy::make_outbound(YAML::Load(interop::replace_all(proxy, "{PORT}", port)), err);
     ASSERT_TRUE(ob) << err;
     body(*ob, server);
+}
+
+TEST(MihomoSingMuxOver, PoolSpreadsOverLeastActiveCarriers) {
+    with_server(kSsIn + "}", kSsOut + mux("yamux", false, ", max-connections: 2, min-streams: 2") + "}",
+                [](ms::proxy::Outbound& out, interop::MihomoServer& server) {
+                    auto echo = interop::echo_server();
+                    std::vector<ms::net::StreamPtr> streams;
+                    for (int i = 0; i < 5; ++i) {
+                        const auto dl = ms::net::after_ms(3000);
+                        streams.push_back(out.dial("127.0.0.1", echo->port(), dl));
+                        ping_mux_stream(*streams.back(), "stream " + std::to_string(i), dl);
+                    }
+                    auto peers = mux_tcp_peers(server.log_text(), echo->port());
+                    ASSERT_EQ(peers.size(), 5u) << server.log_text();
+                    EXPECT_NE(peers[0], peers[2]);
+                    EXPECT_EQ(peers[0], peers[1]);
+                    EXPECT_EQ(peers[2], peers[3]);
+                    EXPECT_EQ(peers[0], peers[4]);
+                });
 }
 
 TEST(MihomoSingMuxOver, UnpaddedSessionRejected) {

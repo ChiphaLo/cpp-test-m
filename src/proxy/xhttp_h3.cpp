@@ -1,8 +1,10 @@
 #include "proxy/xhttp_h3.hpp"
+#include "proxy/xhttp_io.hpp"
 
 #include <nghttp2/nghttp2.h>
 
 #include <cstring>
+#include <mutex>
 
 #include "proxy/encoding.hpp"
 #include "proxy/quic.hpp"
@@ -104,7 +106,30 @@ public:
     std::unique_ptr<Request> request(const Head& head, const std::optional<std::string>& body,
                                      Deadline dl) override;
     void mark_broken() { broken_ = true; }
-    QuicSession& quic() { return *q_; }
+    auto lock_io(Deadline dl) { return io_.acquire(dl); }
+
+    std::size_t read(net::Stream& s, void* p, std::size_t size, Deadline dl) {
+        for (;;) {
+            const auto lk = lock_io(dl);
+            try {
+                return s.read_some(p, size, std::min(dl, net::after_ms(20)));
+            } catch (const NetError& e) {
+                if (!e.timeout() || net::Clock::now() >= dl) throw;
+            }
+        }
+    }
+
+    void finish(net::Stream& s, Deadline dl) {
+        const auto lk = lock_io(dl);
+        q_->finish_stream(s, dl);
+    }
+
+    void release(StreamPtr& s, bool abort) {
+        const auto lk = io_.acquire();
+        if (abort) q_->abort_stream(*s, kRequestCancelled);
+        s->close();
+        s.reset();
+    }
 
     void start(Deadline dl) {
         // Control stream: type 0x00 and an empty SETTINGS frame, so the
@@ -114,13 +139,14 @@ public:
 
 private:
     QuicPtr q_;
-    bool broken_ = false;
+    std::atomic<bool> broken_{false};
+    IoGate io_{"xhttp: h3 I/O deadline"};
 };
 
 class H3Request final : public Request {
 public:
     H3Request(std::shared_ptr<H3Connection> c, StreamPtr s, bool body_done)
-        : c_(std::move(c)), s_(std::move(s)), body_done_(body_done) {}
+        : c_(std::move(c)), s_(std::move(s)), remote_(s_->remote_address()), body_done_(body_done) {}
     ~H3Request() override { H3Request::close(); }
 
     void write(std::string_view data, Deadline dl) override {
@@ -130,12 +156,15 @@ public:
         put_quic_varint(frame, kFrameData);
         put_quic_varint(frame, data.size());
         frame += data;
-        guard([&] { s_->write_all(frame, dl); });
+        guard([&] {
+            const auto lk = c_->lock_io(dl);
+            s_->write_all(frame, dl);
+        });
     }
     void finish(Deadline dl) override {
         if (!s_ || body_done_) return;
         body_done_ = true;
-        guard([&] { c_->quic().finish_stream(*s_, dl); });
+        guard([&] { c_->finish(*s_, dl); });
     }
     int status(Deadline dl) override {
         while (!status_) {
@@ -149,19 +178,17 @@ public:
         while (data_left_ == 0) {
             if (!next_frame(dl)) return 0;
         }
-        const auto k = guard([&] { return s_->read_some(buf, std::min<std::uint64_t>(n, data_left_), dl); });
+        const auto k = guard([&] { return c_->read(*s_, buf, std::min<std::uint64_t>(n, data_left_), dl); });
         if (k == 0) fail("xhttp: h3 DATA frame truncated");
         data_left_ -= k;
         return k;
     }
     void close() override {
         if (!s_) return;
-        if (!eof_ || !body_done_) c_->quic().abort_stream(*s_, kRequestCancelled);
-        s_->close();
-        s_.reset();
+        c_->release(s_, !eof_ || !body_done_);
         c_.reset();
     }
-    std::string remote_address() const override { return s_ ? s_->remote_address() : std::string(); }
+    std::string remote_address() const override { return remote_; }
 
 private:
     template <class F>
@@ -177,7 +204,7 @@ private:
     // Reads one varint; false on a clean end of stream before its first byte.
     bool varint(std::uint64_t& v, Deadline dl, bool eof_ok) {
         unsigned char first;
-        const auto k = guard([&] { return s_->read_some(&first, 1, dl); });
+        const auto k = guard([&] { return c_->read(*s_, &first, 1, dl); });
         if (k == 0) {
             if (eof_ok) return false;
             fail("xhttp: h3 frame truncated");
@@ -186,7 +213,7 @@ private:
         v = first & 0x3f;
         for (std::size_t i = 1; i < len; ++i) {
             unsigned char b;
-            if (guard([&] { return s_->read_some(&b, 1, dl); }) == 0) fail("xhttp: h3 frame truncated");
+            if (guard([&] { return c_->read(*s_, &b, 1, dl); }) == 0) fail("xhttp: h3 frame truncated");
             v = (v << 8) | b;
         }
         return true;
@@ -195,7 +222,7 @@ private:
         out.resize(n);
         std::size_t got = 0;
         while (got < n) {
-            const auto k = guard([&] { return s_->read_some(out.data() + got, n - got, dl); });
+            const auto k = guard([&] { return c_->read(*s_, out.data() + got, n - got, dl); });
             if (k == 0) fail("xhttp: h3 frame truncated");
             got += k;
         }
@@ -238,14 +265,16 @@ private:
 
     std::shared_ptr<H3Connection> c_;
     StreamPtr s_;
+    const std::string remote_;
     bool body_done_;
     bool eof_ = false;
-    int status_ = 0;
+    std::atomic<int> status_{0};
     std::uint64_t data_left_ = 0;
 };
 
 std::unique_ptr<Request> H3Connection::request(const Head& head, const std::optional<std::string>& body,
                                                Deadline dl) {
+    const auto lk = lock_io(dl);
     const std::string section = encode_headers(head);
     std::string first;
     put_quic_varint(first, kFrameHeaders);

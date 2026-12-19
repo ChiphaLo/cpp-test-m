@@ -1,4 +1,5 @@
 #include "proxy/xhttp.hpp"
+#include "proxy/xhttp_io.hpp"
 
 #include <nghttp2/nghttp2.h>
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <thread>
 
 #include "proxy/crypto.hpp"
@@ -541,8 +543,8 @@ std::function<std::string()> session_generator(const Config& c) {
 // ================================================================== HTTP
 //
 // An Exchange is one request and its response; a Transport makes them on
-// the connections of one endpoint. Like the rest of the proxy code, a
-// tunnel is driven by one caller at a time: I/O happens inside the calls.
+// the connections of one endpoint. Independent tunnels can share a
+// transport; access to the underlying TLS and HTTP/2 state is serialized.
 
 namespace {
 
@@ -607,7 +609,12 @@ public:
                                        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 4 << 20}};
         nghttp2_submit_settings(session_, NGHTTP2_FLAG_NONE, iv, 2);
         nghttp2_session_set_local_window_size(session_, NGHTTP2_FLAG_NONE, 0, 16 << 20);
-        flush(dl);
+        try {
+            flush(dl);
+        } catch (...) {
+            nghttp2_session_del(session_);
+            throw;
+        }
     }
     ~H2Conn() {
         if (session_) nghttp2_session_del(session_);
@@ -619,12 +626,31 @@ public:
     H2Conn(const H2Conn&) = delete;
     H2Conn& operator=(const H2Conn&) = delete;
 
-    bool usable() const {
+    bool usable(Deadline dl) {
+        const auto lk = io_.acquire(dl);
+        if (!dead_ && !goaway_ && streams_.empty()) {
+            // Detect EOF or a queued GOAWAY before sending a new request.
+            // SETTINGS and PING frames may arrive between tunnels.
+            try {
+                recv_once(std::min(dl, net::after_ms(1)));
+            } catch (const NetError& e) {
+                if (!e.timeout()) dead_ = true;
+            }
+            if (!dead_ && !goaway_) {
+                try {
+                    flush(dl);
+                } catch (const NetError&) {
+                    // No new request has been written yet.
+                    dead_ = true;
+                }
+            }
+        }
         return !dead_ && !goaway_ && nghttp2_session_check_request_allowed(session_) != 0;
     }
     const std::string& remote() const { return remote_; }
 
     std::int32_t submit(const Request& r, Deadline dl) {
+        const auto lk = io_.acquire(dl);
         check();
         std::vector<std::pair<std::string, std::string>> h = {
             {":method", r.method}, {":scheme", "https"}, {":authority", r.authority}, {":path", r.request_uri()}};
@@ -665,6 +691,7 @@ public:
     }
 
     void write(std::int32_t id, const char* p, std::size_t n, Deadline dl) {
+        const auto lk = io_.acquire(dl);
         auto& st = state(id);
         if (st.out_eof || st.closed) throw NetError(NetError::Kind::Closed, "xhttp: request body closed");
         st.out.append(p, n);
@@ -679,6 +706,7 @@ public:
         }
     }
     void finish(std::int32_t id, Deadline dl) {
+        const auto lk = io_.acquire(dl);
         auto& st = state(id);
         if (st.out_eof || st.closed) return;
         st.out_eof = true;
@@ -687,19 +715,22 @@ public:
     }
     int status(std::int32_t id, Deadline dl) {
         for (;;) {
+            const auto lk = io_.acquire(dl);
             auto& st = state(id);
             if (st.status) return st.status;
             if (st.closed) fail("xhttp: stream closed before the response" + reset_note(st));
-            recv_once(dl);
-            flush(dl);
+            if (recv_turn(dl)) flush(dl);
         }
     }
     int status_now(std::int32_t id) {
+        const auto lk = io_.acquire();
         auto it = streams_.find(id);
         return it == streams_.end() ? 0 : it->second.status;
     }
     std::size_t read(std::int32_t id, void* buf, std::size_t n, Deadline dl) {
+        if (n == 0) return 0;
         for (;;) {
+            const auto lk = io_.acquire(dl);
             auto& st = state(id);
             if (st.pos < st.in.size()) {
                 const auto k = std::min(n, st.in.size() - st.pos);
@@ -718,11 +749,11 @@ public:
                 if (st.error) fail("xhttp: stream reset" + reset_note(st));
                 return 0;
             }
-            recv_once(dl);
-            flush(dl);
+            if (recv_turn(dl)) flush(dl);
         }
     }
     void release(std::int32_t id) {
+        const auto lk = io_.acquire();
         auto it = streams_.find(id);
         if (it == streams_.end()) return;
         auto& st = it->second;
@@ -745,6 +776,16 @@ public:
     }
 
 private:
+    bool recv_turn(Deadline dl) {
+        try {
+            recv_once(std::min(dl, net::after_ms(20)));
+            return true;
+        } catch (const NetError& e) {
+            if (!e.timeout() || net::Clock::now() >= dl) throw;
+            return false;
+        }
+    }
+
     struct State {
         std::string in, out;
         std::size_t pos = 0;
@@ -876,6 +917,7 @@ private:
         return static_cast<ssize_t>(k);
     }
 
+    IoGate io_{"xhttp: h2 I/O deadline"};
     StreamPtr carrier_;
     std::string remote_;
     nghttp2_session* session_ = nullptr;
@@ -909,13 +951,16 @@ class H2Transport final : public Transport {
 public:
     explicit H2Transport(Endpoint e) : e_(std::move(e)) {}
     ExchangePtr start(const Request& r, Deadline dl) override {
-        if (!conn_ || !conn_->usable()) conn_ = std::make_shared<H2Conn>(connect_endpoint(e_, dl), dl);
+        std::unique_lock lk(mu_, dl);
+        if (!lk.owns_lock()) throw NetError(NetError::Kind::Timeout, "xhttp: h2 transport deadline");
+        if (!conn_ || !conn_->usable(dl)) conn_ = std::make_shared<H2Conn>(connect_endpoint(e_, dl), dl);
         const auto id = conn_->submit(r, dl);
         return std::make_unique<H2Exchange>(conn_, id);
     }
 
 private:
     Endpoint e_;
+    std::timed_mutex mu_;
     std::shared_ptr<H2Conn> conn_;
 };
 
@@ -930,22 +975,35 @@ class H1Pool {
 public:
     explicit H1Pool(Endpoint e) : e_(std::move(e)) {}
     std::unique_ptr<H1Conn> take(Deadline dl) {
-        if (!idle_.empty()) {
-            auto c = std::move(idle_.back());
-            idle_.pop_back();
-            return c;
+        for (;;) {
+            std::unique_ptr<H1Conn> c;
+            {
+                std::lock_guard lk(mu_);
+                if (idle_.empty()) break;
+                c = std::move(idle_.back());
+                idle_.pop_back();
+            }
+            // Unsolicited bytes and EOF both invalidate an HTTP/1.1 idle
+            // connection. Do this before writing a potentially non-idempotent request.
+            char extra;
+            try {
+                c->s->read_some(&extra, 1, std::min(dl, net::after_ms(1)));
+            } catch (const NetError& e) {
+                if (e.timeout() && net::Clock::now() < dl) return c;
+            }
         }
         auto c = std::make_unique<H1Conn>();
         c->s = connect_endpoint(e_, dl);
         return c;
     }
     void give_back(std::unique_ptr<H1Conn> c) {
-        if (idle_.size() < 4) idle_.push_back(std::move(c));
-        else c->s->close();
+        std::lock_guard lk(mu_);
+        if (c->rbuf.empty() && idle_.size() < 4) idle_.push_back(std::move(c));
     }
 
 private:
     Endpoint e_;
+    std::mutex mu_;
     std::vector<std::unique_ptr<H1Conn>> idle_;
 };
 
@@ -1199,6 +1257,8 @@ class H3Transport final : public Transport {
 public:
     explicit H3Transport(Endpoint e) : e_(std::move(e)) {}
     ExchangePtr start(const Request& r, Deadline dl) override {
+        std::unique_lock lk(mu_, dl);
+        if (!lk.owns_lock()) throw NetError(NetError::Kind::Timeout, "xhttp: h3 transport deadline");
         if (!conn_ || !conn_->usable()) conn_ = h3::connect(e_.opts, e_.server, e_.port, e_.tls, dl);
         h3::Head head;
         head.method = r.method;
@@ -1222,6 +1282,7 @@ public:
 
 private:
     Endpoint e_;
+    std::timed_mutex mu_;
     std::shared_ptr<h3::Connection> conn_;
 };
 #endif
@@ -1241,6 +1302,97 @@ TransportPtr make_transport(const Endpoint& e) {
     }
     return std::make_shared<H2Transport>(e);
 }
+
+// XMUX accounts for tunnel acquisitions, not the number of HTTP requests
+// produced by a tunnel (e.g. a packet-up GET and its many POSTs).
+class ReusePool : public std::enable_shared_from_this<ReusePool> {
+    struct Entry {
+        TransportPtr transport;
+        Deadline born;
+        std::optional<std::int64_t> requests, seconds;
+        std::int64_t active = 0, reuses = 0, reuse_limit = 0;
+
+        bool exhausted(Deadline now) const {
+            return (requests && *requests <= 0) || (reuse_limit && reuses >= reuse_limit) ||
+                   (seconds && std::chrono::duration_cast<std::chrono::seconds>(now - born).count() >= *seconds);
+        }
+    };
+
+    class Lease final : public Transport {
+    public:
+        Lease(std::weak_ptr<ReusePool> pool, std::shared_ptr<Entry> entry)
+            : pool_(std::move(pool)), entry_(std::move(entry)) {}
+        ~Lease() override {
+            if (auto pool = pool_.lock()) pool->release(entry_);
+        }
+        ExchangePtr start(const Request& r, Deadline dl) override { return entry_->transport->start(r, dl); }
+
+    private:
+        std::weak_ptr<ReusePool> pool_;
+        std::shared_ptr<Entry> entry_;
+    };
+
+public:
+    ReusePool(Endpoint endpoint, const ReuseConfig& cfg)
+        : endpoint_(std::move(endpoint)), cfg_(cfg), concurrency_(cfg_.max_concurrency.rand()),
+          connections_(cfg_.max_connections.rand()) {}
+
+    TransportPtr take() {
+        // Keep retired entries alive until the pool lock is released.
+        std::vector<std::shared_ptr<Entry>> retired;
+        std::lock_guard lk(mu_);
+        const auto now = net::Clock::now();
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if ((*it)->active == 0 && (*it)->exhausted(now)) {
+                retired.push_back(std::move(*it));
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        auto best = entries_.end();
+        if (connections_ == 0 || entries_.size() >= static_cast<std::uint64_t>(connections_)) {
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                const auto& e = **it;
+                if (e.exhausted(now) || (concurrency_ > 0 && e.active >= concurrency_)) continue;
+                if (best == entries_.end() || e.active < (*best)->active) best = it;
+            }
+        }
+        const bool reused = best != entries_.end();
+        std::shared_ptr<Entry> e;
+        if (reused) {
+            e = *best;
+        } else {
+            // max-connections fills a target pool size. Like mihomo, we
+            // open another transport if none can take a new tunnel.
+            e = std::make_shared<Entry>();
+            e->transport = make_transport(endpoint_);
+            e->born = now;
+            if (cfg_.c_max_reuse_times.max > 0) e->reuse_limit = cfg_.c_max_reuse_times.rand();
+            if (cfg_.h_max_request_times.max > 0) e->requests = cfg_.h_max_request_times.rand();
+            if (cfg_.h_max_reusable_secs.max > 0) e->seconds = cfg_.h_max_reusable_secs.rand();
+            entries_.push_back(e);
+        }
+        auto lease = std::make_shared<Lease>(weak_from_this(), e);
+        if (reused && e->reuse_limit) ++e->reuses;
+        if (e->requests && *e->requests > 0) --*e->requests;
+        ++e->active;
+        return lease;
+    }
+
+private:
+    void release(const std::shared_ptr<Entry>& entry) {
+        std::lock_guard lk(mu_);
+        if (--entry->active == 0 && entry->exhausted(net::Clock::now())) std::erase(entries_, entry);
+    }
+
+    const Endpoint endpoint_;
+    const ReuseConfig cfg_;
+    const std::int64_t concurrency_, connections_;
+    std::mutex mu_;
+    std::vector<std::shared_ptr<Entry>> entries_;
+};
 
 // ------------------------------------------------------------------- modes
 
@@ -1267,6 +1419,7 @@ public:
             ex_->close();
         }
         ex_.reset();
+        t_.reset();
     }
     std::string remote_address() const override { return ex_ ? ex_->remote_address() : std::string(); }
 
@@ -1314,6 +1467,8 @@ public:
         }
         if (d_) d_->close();
         d_.reset();
+        up_.reset();
+        down_.reset();
     }
     std::string remote_address() const override { return d_ ? d_->remote_address() : std::string(); }
 
@@ -1353,6 +1508,8 @@ public:
     void close() override {
         if (d_) d_->close();
         d_.reset();
+        up_.reset();
+        down_.reset();
     }
     std::string remote_address() const override { return d_ ? d_->remote_address() : std::string(); }
 
@@ -1421,13 +1578,15 @@ Config read_config(const Opts& x) {
     return c;
 }
 
-void check_reuse(const Opts& r) {
-    if (!r.valid()) return;
-    checked_range(r.str("max-concurrency"), "0", "max-concurrency");
-    checked_range(r.str("max-connections"), "0", "max-connections");
-    checked_range(r.str("c-max-reuse-times"), "0", "c-max-reuse-times");
-    checked_range(r.str("h-max-request-times"), "0", "h-max-request-times");
-    checked_range(r.str("h-max-reusable-secs"), "0", "h-max-reusable-secs");
+std::optional<ReuseConfig> read_reuse(const Opts& r) {
+    if (!r.valid()) return std::nullopt;
+    return ReuseConfig{
+        checked_range(r.str("max-concurrency"), "0", "max-concurrency"),
+        checked_range(r.str("max-connections"), "0", "max-connections"),
+        checked_range(r.str("c-max-reuse-times"), "0", "c-max-reuse-times"),
+        checked_range(r.str("h-max-request-times"), "0", "h-max-request-times"),
+        checked_range(r.str("h-max-reusable-secs"), "0", "h-max-reusable-secs"),
+    };
 }
 
 std::string request_host(const std::string& host, const std::string& servername, const std::string& server) {
@@ -1469,7 +1628,7 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
     p.upload.host = request_host(p.upload.host, o.str("servername"), server);
     p.up = make_endpoint(o, server, port, tls);
 
-    if (x.sub("reuse-settings").valid()) check_reuse(x.sub("reuse-settings"));
+    p.up_reuse = read_reuse(x.sub("reuse-settings"));
     const YAML::Node ds = x.valid() ? x.node()["download-settings"] : YAML::Node();
     const bool has_download = ds.IsDefined() && !ds.IsNull();
     if (has_download) {
@@ -1501,7 +1660,8 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
             for (const auto& [k, v] : d.map("headers")) dc.headers.emplace_back(k, v);
         }
         dc.host = request_host(d.has("host") ? d.str("host") : x.str("host"), mo.str("servername"), dserver);
-        if (d.sub("reuse-settings").valid()) check_reuse(d.sub("reuse-settings"));
+        p.down_reuse = read_reuse(d.sub("reuse-settings"));
+        if (!p.down_reuse) p.down_reuse = p.up_reuse;
         p.down = make_endpoint(mo, dserver, static_cast<std::uint16_t>(mo.integer("port")), std::move(dtls));
         p.download_cfg = std::move(dc);
     }
@@ -1524,13 +1684,27 @@ Plan parse_plan(const Opts& o, const std::string& server, std::uint16_t port, co
     return p;
 }
 
-StreamPtr dial(const Plan& p, Deadline dl) {
-    const auto up = make_transport(p.up);
+struct Client::State {
+    explicit State(Plan config) : plan(std::move(config)) {
+        if (plan.up_reuse) up = std::make_shared<ReusePool>(plan.up, *plan.up_reuse);
+        if (plan.down && plan.down_reuse) down = std::make_shared<ReusePool>(*plan.down, *plan.down_reuse);
+    }
+
+    Plan plan;
+    std::shared_ptr<ReusePool> up, down;
+};
+
+Client::Client(Plan plan) : state_(std::make_unique<State>(std::move(plan))) {}
+Client::~Client() = default;
+
+StreamPtr Client::dial(Deadline dl) const {
+    const Plan& p = state_->plan;
+    const auto up = state_->up ? state_->up->take() : make_transport(p.up);
     if (p.mode == "stream-one") {
         auto ex = up->start(stream_request(p.upload, p.upload.uplink_method_n(), "", true), dl);
         return std::make_unique<StreamOne>(up, std::move(ex));
     }
-    const auto down = p.down ? make_transport(*p.down) : up;
+    const auto down = p.down ? (state_->down ? state_->down->take() : make_transport(*p.down)) : up;
     const Config& dcfg = p.download_cfg ? *p.download_cfg : p.upload;
     const std::string session = session_generator(p.upload)();
     // Open the download first so the server has the session before uploads.
@@ -1542,5 +1716,7 @@ StreamPtr dial(const Plan& p, Deadline dl) {
     return std::make_unique<PacketUp>(up, down, std::move(d), p.upload, session,
                                       static_cast<std::size_t>(p.max_each_post.rand()), p.min_interval);
 }
+
+StreamPtr dial(const Plan& p, Deadline dl) { return Client(p).dial(dl); }
 
 }  // namespace ms::proxy::xhttp

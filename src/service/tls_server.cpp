@@ -6,6 +6,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -133,24 +134,28 @@ std::string check_key_pair(const std::string& cert_pem, const std::string& key_p
 }
 
 void generate_self_signed(const std::string& common_name, std::string& cert_pem, std::string& key_pem) {
-    EVP_PKEY* key = EVP_EC_gen("P-256");
+    const auto key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>(EVP_EC_gen("P-256"), EVP_PKEY_free);
     if (!key) throw std::runtime_error("EC key generation failed: " + openssl_error());
-    X509* x = X509_new();
-    X509_set_version(x, 2);
+    const auto cert = std::unique_ptr<X509, decltype(&X509_free)>(X509_new(), X509_free);
+    X509* x = cert.get();
+    if (!x || X509_set_version(x, 2) != 1) throw std::runtime_error("certificate allocation failed: " + openssl_error());
     unsigned char serial[16];
-    RAND_bytes(serial, sizeof serial);
+    if (RAND_bytes(serial, sizeof serial) != 1) throw std::runtime_error("certificate serial generation failed");
     serial[0] &= 0x7f;
     BIGNUM* bn = BN_bin2bn(serial, sizeof serial, nullptr);
     BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(x));
     BN_free(bn);
     X509_gmtime_adj(X509_getm_notBefore(x), -3600);
     X509_gmtime_adj(X509_getm_notAfter(x), 10L * 365 * 24 * 3600);
-    X509_set_pubkey(x, key);
-    X509_NAME* nm = X509_get_subject_name(x);
-    X509_NAME_add_entry_by_txt(nm, "O", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("MiaoSpeed"), -1, -1, 0);
-    X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1,
-                               -1, 0);
-    X509_set_issuer_name(x, nm);
+    X509_set_pubkey(x, key.get());
+    const auto nm = std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)>(X509_NAME_new(), X509_NAME_free);
+    if (!nm ||
+        X509_NAME_add_entry_by_txt(nm.get(), "O", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("MiaoSpeed"), -1, -1, 0) != 1 ||
+        X509_NAME_add_entry_by_txt(nm.get(), "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0) != 1 ||
+        X509_set_subject_name(x, nm.get()) != 1 || X509_set_issuer_name(x, nm.get()) != 1)
+        throw std::runtime_error("certificate name configuration failed: " + openssl_error());
     X509V3_CTX v3;
     X509V3_set_ctx_nodb(&v3);
     X509V3_set_ctx(&v3, x, x, nullptr, nullptr, 0);
@@ -166,9 +171,7 @@ void generate_self_signed(const std::string& common_name, std::string& cert_pem,
             X509_EXTENSION_free(ext);
         }
     }
-    if (!X509_sign(x, key, EVP_sha256())) {
-        X509_free(x);
-        EVP_PKEY_free(key);
+    if (!X509_sign(x, key.get(), EVP_sha256())) {
         throw std::runtime_error("certificate signing failed: " + openssl_error());
     }
     auto to_pem = [](auto writer) {
@@ -181,9 +184,7 @@ void generate_self_signed(const std::string& common_name, std::string& cert_pem,
         return s;
     };
     cert_pem = to_pem([&](BIO* b) { PEM_write_bio_X509(b, x); });
-    key_pem = to_pem([&](BIO* b) { PEM_write_bio_PrivateKey(b, key, nullptr, nullptr, 0, nullptr, nullptr); });
-    X509_free(x);
-    EVP_PKEY_free(key);
+    key_pem = to_pem([&](BIO* b) { PEM_write_bio_PrivateKey(b, key.get(), nullptr, nullptr, 0, nullptr, nullptr); });
 }
 
 std::shared_ptr<ssl::context> make_server_tls(const TlsServerConfig& cfg) {

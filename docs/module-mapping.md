@@ -51,25 +51,26 @@
 | sing-vmess `client.go`、`protocol.go` | `src/proxy/vmess.cpp` | VMess AEAD 握手、响应认证、分块与 global-padding |
 | quic-go、mihomo QUIC 传输 | `src/proxy/quic.{hpp,cpp}`、`src/net/tls_internal.hpp` | ngtcp2、TLS 1.3、单向流、双向流、DATAGRAM、拥塞控制和截止时间 |
 | mihomo `adapter/outbound/hysteria2.go`、sing-quic `hysteria2` | `src/proxy/hysteria2.{hpp,cpp}`、`quic.cpp` | HTTP/3 认证、静态 QPACK、Salamander 与 Gecko、TCP、UDP 分片、端口跳跃与速率协商 |
+| sing-quic `hysteria2/realm` 客户端 | `src/proxy/hysteria2_realm.{hpp,cpp}` | STUN、HTTP/1.1 控制端请求、打洞与复用 UDP socket；不实现 Realm 服务端 |
 | sing-quic `hysteria2/congestion` | `src/proxy/brutal.{h,c}` | Brutal 的丢包补偿、拥塞窗口与发送调度，使用锁定版 ngtcp2 的内部回调 |
 | mihomo `adapter/outbound/tuic.go`、`transport/tuic/{v4,v5}` | `src/proxy/tuic.{hpp,cpp}` | v4 令牌、v5 TLS exporter、TCP、native / quic UDP 中继与 UoT |
 | mihomo `adapter/outbound/mieru.go`、mieru `pkg/protocol`、`pkg/cipher`、`apis/trafficpattern` | `src/proxy/mieru.{hpp,cpp}` | PBKDF2 时间窗密钥、XChaCha20-Poly1305 隐式与无状态随机数、用户提示、会话与数据段元数据、填充、低熵编码、流量模式推导，TCP 底层与带重传的 UDP 底层，NO_WAIT 握手与 UDP ASSOCIATE 分帧 |
 | mihomo `adapter/outbound/miu.go`、`transport/miu` | `src/proxy/miu.{hpp,cpp}` | PSK 令牌与认证头、设置帧、OPEN/DATA/END/RESET 帧、AnyTLS 格式的填充方案与按记录切分、服务端设置与填充更新、TCP 空闲通道复用；UoT v2 使用专用通道，不做后台预热，声明 raw=0 |
 | mihomo `adapter/outbound/openvpn.go`、`transport/openvpn` | `src/proxy/openvpn.{hpp,cpp}`、`lzo.{hpp,cpp}`、`netstack.{hpp,cpp}` | 配置校验、可靠控制通道（重传、确认、乱序缓冲）、tls-auth / tls-crypt / tls-crypt-v2、内存 BIO 上的 TLS、key method 2 与 TLS 1.0 PRF、PUSH_REPLY 与密码协商、AEAD 与 CBC+HMAC 数据通道、P_DATA_V1/V2、comp-lzo 分帧与 LZO1X 解压、保活、服务端重协商；不主动发起重协商 |
-| mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码与紧凑下行、码表与提示、Ed25519 密钥推导、KIP 握手、记录层换钥、legacy HTTP 伪装与 UoT；码表洗牌复刻 Go `math/rand` |
+| mihomo `adapter/outbound/sudoku.go`、`transport/sudoku` | `src/proxy/sudoku*.{hpp,cpp}`、`go_rand.{hpp,cpp}` | 谜题编码、紧凑下行、KIP 握手、记录层换钥、HTTP mask、显式 TCP 复用与 UoT；码表洗牌复刻 Go `math/rand` |
 | mihomo `adapter/outbound/shadowquic.go`、`transport/shadowquic`、metacubex/jls-quic-go | `src/proxy/shadowquic.cpp`、`quic_jls.{hpp,cpp}`、`quic.cpp` | QUIC v1/v2 内的 JLS TLS 1.3 客户端（跳过伪装证书、校验服务端 Finished）、TCP 命令、数据报与单向流两种 UDP、Brutal 扩展协商、quic-go 的 v2 换密钥标签 |
 | mihomo `adapter/outbound/masque.go`、`transport/masque`、metacubex/connect-ip-go | `src/proxy/masque.cpp`、`netstack.cpp`、`quic.cpp` | 固定 ECDSA 公钥的双向认证、HTTP/3 CONNECT-IP（数据报、路由通告、发送节奏）、HTTP/2 capsule 模式、h3-l4proxy 普通 CONNECT；隧道内 TCP/UDP 走 lwIP |
 | mihomo `adapter/outbound/wireguard.go`、wireguard-go `device`、metacubex/amneziawg-go `device_v1` 与 `device` | `src/proxy/wireguard.cpp`、`netstack.{hpp,cpp}` | Noise IKpsk2 握手、cookie、换钥与保活、多对端按 allowed-ips 选路、reserved；AmneziaWG v1/v1.5/v2 的垃圾包、消息填充、类型范围与 i/j 特征包，v3 的头部保护、随机尾部、内容填充、v3 标签与计时项 |
 | sing `common/uot` | `src/proxy/uot.hpp` | TUIC 与 Shadowsocks 共用的 UoT v1/v2 帧和多目标 UDP 关联 |
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
-| mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/2 多流 / HTTP/1.1 / HTTP/3 客户端、浏览器默认头、padding 与 obfs、session / seq / 上行数据 placement、session 表、download-settings；reuse-settings 只校验 |
+| mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/1.1 / HTTP/2 / HTTP/3、padding 与 obfs、session / seq / 上行数据 placement、download-settings 和 reuse-settings；无后台 PING |
 | mihomo `transport/mkcp` | `src/proxy/mkcp.{hpp,cpp}`、`transport.cpp` | VMess 的 mKCP 传输：段格式、简单认证 / AES-GCM、五种伪装头、发送 / 接收窗口、ACK 与快速重传、RTT/RTO、拥塞控制、关闭状态机 |
 | mihomo `transport/kcptun`、metacubex/kcp-go、metacubex/smux、golang/snappy | `src/proxy/kcptun.cpp`、`twofish_tables.inc`、`mux.cpp` | KCP 流模式 ARQ 与四种模式预设、kcp-go 的 FEC 包头与 Reed-Solomon 编解码、14 种整包加密（CFB 固定 IV + CRC32、AES-GCM、Salsa20、XOR 表）、snappy 分帧、smux v1/v2 与保活；不做多会话复用 |
 | mihomo `transport/vmess/tls.go`（`StreamTLSConn` 的 ShadowTLS / Restls / JLS 分支） | `src/proxy/plugins.cpp`（`parse_tls_security`、`tls_security_handshake`）、`tls.{hpp,cpp}` | Trojan、VMess、VLESS、AnyTLS 的 `shadow-tls-opts` / `restls-opts` / `jls-opts`：随 `TlsConfig` 进入所有走 TLS 的传输，拨号时取当时的 SNI 与 ALPN；安全模式互斥检查与 mihomo 文字一致 |
 | mihomo `transport/restls`、metacubex/restls-client-go v0.1.9 | `src/proxy/restls.cpp`、`minitls.{hpp,cpp}`、`plugins.cpp` | TLS 1.3（经 minitls 的会话 ID、首条加密记录掩码与 Finished 记录钩子）与自带 TLS 1.2 ECDHE 客户端的握手认证、Restls 记录的 MAC / 长度掩码 / 命令、脚本解析与回复机制、TLS 1.2 GCM 计数器、证书指纹与 name-cert-verify；Shadowsocks / Snell 插件与 AnyTLS `restls-opts` |
 | mihomo `transport/jls`、metacubex/jls-tls `jls.go` | `src/proxy/minitls.{hpp,cpp}`、`plugins.cpp` | JLS 伪随机数（AES-256-GCM、32 字节 nonce、避开降级标记与 HRR 后缀）、ServerHello 认证、认证后跳过伪装证书校验；Shadowsocks / Snell 插件与 AnyTLS `jls-opts` |
-| mihomo `component/ech`、Go `crypto/tls` ECH 客户端 | `src/proxy/hpke.{hpp,cpp}`、`minitls.{hpp,cpp}`、`tls.cpp`、`net/dns.cpp` | `ech-opts`（config / HTTPS 记录查询 / query-server-name）、HPKE base 模式、ECHConfigList 选择、内外层 ClientHello 与接受确认；QUIC 上的 ECH、retry configs 与 HelloRetryRequest 不支持 |
-| mihomo `adapter/outbound/singmux.go`，metacubex/sing-mux | `src/proxy/singmux.{hpp,cpp}` | 包装任意出站；smux v1、yamux 与 h2mux（nghttp2）会话，填充、UDP 与 Brutal 带宽交换；不做会话池 |
+| mihomo `component/ech`、Go `crypto/tls` ECH 客户端 | `src/proxy/hpke.{hpp,cpp}`、`minitls.{hpp,cpp}`、`tls.cpp`、`quic.cpp`、`net/dns.cpp` | `ech-opts`、HTTPS 记录查询、HPKE 与接受确认；QUIC 使用 OpenSSL 4 ECH，内置 TCP 实现不支持 retry configs、HelloRetryRequest |
+| mihomo `adapter/outbound/singmux.go`，metacubex/sing-mux | `src/proxy/singmux.{hpp,cpp}` | 包装任意出站；smux v1、yamux、h2mux、填充、UDP 与 Brutal 带宽交换；在兼容载体上支持会话池 |
 
 ## 测试宏与结果项
 
@@ -109,4 +110,4 @@
 | --- | --- |
 | `net/http/pprof`（`-pprof`） | Go 运行时专有；参数保留但不生效 |
 | `android/`, `docker/`, `miaospeed.sh`, `Makefile` | 打包脚本，不属于程序本身 |
-| mihomo 中其余协议的原生实现 | 代理协议均已有原生入口，不代表配置能力完全对齐。GostRelay、X365 已有原生出站；TrustTunnel 支持 HTTP/2 与 HTTP/3 CONNECT 及 `_udp2` UDP 隧道，仅 HTTP/2 支持连接池与健康检查；XHTTP 的 reuse-settings 不做跨拨号连接池（见上方 `transport/xhttp` 行） |
+| mihomo 中其余协议的原生实现 | 代理协议均已有原生入口，不代表配置能力完全对齐。GostRelay、X365 已有原生出站；TrustTunnel 支持 HTTP/2 与 HTTP/3 CONNECT 及 `_udp2` UDP 隧道，仅 HTTP/2 支持连接池与健康检查 |

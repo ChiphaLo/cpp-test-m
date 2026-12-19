@@ -226,6 +226,27 @@ TEST(Xhttp, PlansMirrorMihomoChecks) {
               std::string::npos);
 }
 
+TEST(Xhttp, XmuxDownloadSettingsInheritOrReplacePoolLimits) {
+    const auto p = plan("network: xhttp, xhttp-opts: {reuse-settings: {max-connections: 2-3, "
+                        "h-max-reusable-secs: 7}, download-settings: {server: dl.example}}");
+    ASSERT_TRUE(p.up_reuse && p.down_reuse);
+    EXPECT_EQ(p.up_reuse->max_connections.min, 2);
+    EXPECT_EQ(p.down_reuse->max_connections.max, 3);
+    EXPECT_EQ(p.down_reuse->h_max_reusable_secs.min, 7);
+
+    const auto overridden = plan("network: xhttp, xhttp-opts: {reuse-settings: {max-connections: 2}, "
+                                 "download-settings: {reuse-settings: {c-max-reuse-times: 4}}}");
+    ASSERT_TRUE(overridden.down_reuse);
+    EXPECT_EQ(overridden.down_reuse->max_connections.min, 0);
+    EXPECT_EQ(overridden.down_reuse->c_max_reuse_times.min, 4);
+
+    const auto download_only = plan("network: xhttp, xhttp-opts: {download-settings: "
+                                    "{reuse-settings: {h-max-request-times: 2}}}");
+    EXPECT_FALSE(download_only.up_reuse);
+    ASSERT_TRUE(download_only.down_reuse);
+    EXPECT_EQ(download_only.down_reuse->h_max_request_times.min, 2);
+}
+
 #ifdef MIAOSPEED_HAVE_QUIC
 TEST(Xhttp, Http3HeaderSections) {
     x::h3::Head head{"POST", "h.example", "/p", {{"content-type", "application/grpc"}}};

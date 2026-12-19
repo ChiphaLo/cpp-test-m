@@ -5,13 +5,19 @@
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+#include <openssl/ech.h>
+#define MIAOSPEED_QUIC_ECH 1
+#endif
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <deque>
 #include <map>
 #include <utility>
@@ -39,6 +45,45 @@ int ngtcp2_crypto_hkdf_expand_label(uint8_t* dest, size_t destlen, const ngtcp2_
 }
 
 namespace ms::proxy {
+
+struct QuicClientIdentity {
+    using Cert = std::unique_ptr<X509, decltype(&X509_free)>;
+    std::vector<Cert> chain;
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
+
+    QuicClientIdentity(const std::string& cert_pem, const std::string& key_pem) {
+        if (cert_pem.empty() || key_pem.empty() || cert_pem.size() > INT_MAX || key_pem.size() > INT_MAX)
+            fail("quic: certificate and private-key must both contain valid PEM");
+        using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
+        const Bio certs(BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())), BIO_free);
+        const Bio keys(BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size())), BIO_free);
+        if (!certs || !keys) fail("quic: cannot allocate TLS identity");
+
+        ERR_clear_error();
+        while (X509* cert = PEM_read_bio_X509(certs.get(), nullptr, nullptr, nullptr)) {
+            Cert owned(cert, X509_free);
+            chain.push_back(std::move(owned));
+        }
+        const auto cert_error = ERR_peek_last_error();
+        ERR_clear_error();
+        if (chain.empty() || ERR_GET_LIB(cert_error) != ERR_LIB_PEM ||
+            ERR_GET_REASON(cert_error) != PEM_R_NO_START_LINE)
+            fail("quic: invalid client certificate chain");
+        // Never ask for a passphrase on stdin.
+        key.reset(PEM_read_bio_PrivateKey(keys.get(), nullptr, +[](char*, int, int, void*) { return 0; }, nullptr));
+        const bool valid = key && X509_check_private_key(chain.front().get(), key.get()) == 1;
+        ERR_clear_error();
+        if (!valid) fail("quic: invalid client private key or certificate mismatch");
+    }
+
+    void install(SSL* ssl) const {
+        if (SSL_use_certificate(ssl, chain.front().get()) != 1 || SSL_use_PrivateKey(ssl, key.get()) != 1)
+            fail("quic: cannot install the client certificate and private key");
+        for (std::size_t i = 1; i < chain.size(); ++i)
+            if (SSL_add1_chain_cert(ssl, chain[i].get()) != 1) fail("quic: cannot install the client certificate chain");
+    }
+};
+
 namespace {
 
 // Packet limits per AEAD (RFC 9001 section 6.6), as in crypto/shared.h.
@@ -129,6 +174,9 @@ public:
         static const int crypto_init = ngtcp2_crypto_ossl_init();
         if (crypto_init != 0) fail("quic: failed to initialize OpenSSL");
         if (options_.jls) {
+            if (options_.ech.enabled) fail("quic: ECH cannot be combined with JLS");
+            if (options_.identity || !options_.verify_name.empty())
+                fail("quic: certificate options cannot be combined with JLS");
             auto name = o.str("sni");
             if (name.empty()) name = o.str("servername");
             if (name.empty()) name = o.str("server");
@@ -172,6 +220,21 @@ public:
         if (jls_) {
             if (jls_->alpn().empty()) fail("quic: no ALPN negotiated");
         } else {
+#ifdef MIAOSPEED_QUIC_ECH
+            if (options_.ech.enabled) {
+                char* inner = nullptr;
+                char* outer = nullptr;
+                const auto status = SSL_ech_get1_status(ssl_, &inner, &outer);
+                OPENSSL_free(inner);
+                OPENSSL_free(outer);
+                // BAD_NAME also covers verification errors ignored by an
+                // explicitly unverified/pinned connection. ECH itself
+                // must still have succeeded; fingerprint checks follow.
+                const bool verify = SSL_get_verify_mode(ssl_) & SSL_VERIFY_PEER;
+                if (status != SSL_ECH_STATUS_SUCCESS && (verify || status != SSL_ECH_STATUS_BAD_NAME))
+                    fail("quic: ECH was not accepted");
+            }
+#endif
             net::check_tls_pin(ssl_, options_.pin);
             if (options_.after_handshake) options_.after_handshake(ssl_);
             const unsigned char* alpn;
@@ -335,11 +398,23 @@ private:
         const bool ip = inet_pton(AF_INET, name.c_str(), addr) == 1 || inet_pton(AF_INET6, name.c_str(), addr) == 1;
         if (!ip && !options_.disable_sni && SSL_set_tlsext_host_name(ssl_, name.c_str()) != 1)
             fail("quic: invalid SNI");
-        if (!o.boolean("skip-cert-verify") && options_.pin.empty()) {
+        if (options_.ech.enabled) {
+            if (ip || options_.disable_sni) fail("quic: ECH requires a DNS server name and SNI");
+#ifdef MIAOSPEED_QUIC_ECH
+            const auto config = ech_config_list(options_.ech, name);
+            if (SSL_set1_ech_config_list(ssl_, bytes(config), config.size()) != 1)
+                fail("quic: cannot configure ECH");
+#endif
+        }
+        if ((!o.boolean("skip-cert-verify") || !options_.verify_name.empty()) && options_.pin.empty()) {
+            const auto& verify_name = options_.verify_name.empty() ? name : options_.verify_name;
+            const bool verify_ip = inet_pton(AF_INET, verify_name.c_str(), addr) == 1 ||
+                                   inet_pton(AF_INET6, verify_name.c_str(), addr) == 1;
             SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            if ((ip ? X509_VERIFY_PARAM_set1_ip_asc(param, name.c_str()) : SSL_set1_host(ssl_, name.c_str())) != 1)
+            if ((verify_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, verify_name.c_str())
+                           : SSL_set1_host(ssl_, verify_name.c_str())) != 1)
                 fail("quic: cannot configure certificate verification");
         } else {
             SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
@@ -351,6 +426,7 @@ private:
         }
         if (wire.empty() || wire.size() > 65535 || SSL_set_alpn_protos(ssl_, bytes(wire), wire.size()))
             fail("quic: invalid ALPN list");
+        if (options_.identity) options_.identity->install(ssl_);
         if (options_.before_handshake) options_.before_handshake(ssl_);
     }
 
@@ -815,13 +891,27 @@ net::Clock::duration QuicPorts::interval() const {
     return min_interval + net::Clock::duration(crypto::random_u64() % (span.count() + 1));
 }
 
-QuicOptions::QuicOptions(const Opts& o) {
-    if (o.sub("ech-opts").boolean("enable") || o.has("reality-opts") || !o.str("certificate").empty() ||
-        !o.str("private-key").empty() || !o.str("name-cert-verify").empty())
-        fail("quic: unsupported TLS options");
-    for (const auto* key : {"sni", "servername", "fingerprint", "skip-cert-verify"}) {
+bool quic_ech_available() {
+#ifdef MIAOSPEED_QUIC_ECH
+    return true;
+#else
+    return false;
+#endif
+}
+
+QuicOptions::QuicOptions(const Opts& o) : ech(parse_ech_config(o)) {
+    if (ech.enabled && !quic_ech_available()) fail("quic: ECH requires OpenSSL 4 with ECH enabled");
+    if (o.has("reality-opts")) fail("quic: REALITY is unsupported");
+    for (const auto* key : {"sni", "servername", "fingerprint", "skip-cert-verify", "name-cert-verify",
+                            "certificate", "private-key"}) {
         if (o.has(key) && !o.node()[key].IsScalar()) fail(std::string("quic: invalid ") + key);
     }
+    verify_name = o.str("name-cert-verify");
+    if (verify_name.find('\0') != std::string::npos) fail("quic: invalid name-cert-verify");
+    const auto cert = o.str("certificate");
+    const auto key = o.str("private-key");
+    if (!cert.empty() || !key.empty())
+        identity = std::make_shared<QuicClientIdentity>(load_pem_option(cert), load_pem_option(key));
     if (o.has("alpn")) {
         alpn = o.list("alpn");
         if (alpn.empty()) fail("quic: ALPN must not be empty");
@@ -848,7 +938,10 @@ unsigned quic_uint_option(const Opts& o, const char* key) {
 
 QuicPtr quic_connect(const Opts& o, const QuicOptions& options, Deadline dl) {
     const auto port = options.hopping ? options.hopping->pick() : static_cast<std::uint16_t>(o.integer("port"));
-    auto udp = open_udp_to(o.str("server"), port, dl, o);
+    return quic_connect(open_udp_to(o.str("server"), port, dl, o), o, options, dl);
+}
+
+QuicPtr quic_connect(UdpTarget udp, const Opts& o, const QuicOptions& options, Deadline dl) {
     auto session = std::make_shared<Session>(std::move(udp), options);
     session->connect(o, dl);
     return session;

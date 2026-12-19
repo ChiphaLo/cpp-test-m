@@ -24,6 +24,7 @@ struct WsOptions {
     std::string early_data_header;  // empty: early data appended to the path
     bool v2ray_http_upgrade = false;
     bool v2ray_http_upgrade_fast_open = false;
+    bool validate_server_accept = false;
 };
 // Reads mihomo's ws-opts (path, headers, max-early-data,
 // early-data-header-name, v2ray-http-upgrade, v2ray-http-upgrade-fast-open).

@@ -65,7 +65,9 @@ ctest --test-dir build --output-on-failure
 两种协议共用 `network` 传输层，可配置 `tcp`、`ws`、`http`、`httpupgrade`、`h2`、`grpc`、`xhttp` 和 TLS。
 VMess 另有 `network: mkcp`（或 `kcp`）：按 mihomo 的 `transport/mkcp` 实现 V2Ray mKCP，`mkcp-opts` 的 `mtu`、`tti`、`uplink-capacity`、`downlink-capacity`、`congestion`、`write-buffer`、`read-buffer` 决定窗口与重传，`seed` 为空时用 FNV-1a 简单认证、否则用 AES-128-GCM，`header` 支持 `srtp`、`utp`、`wechat-video`、`dtls`、`wireguard` 伪装头，可再叠加 TLS。关闭连接时直接向对端发送终止段，不等 mihomo 那样的慢关闭流程。
 `httpupgrade` 使用 HTTP/1.1 Upgrade 建立不带 WebSocket 分帧的双向字节流；可通过 `httpupgrade-opts.host`、`path` 和 `headers` 配置请求。
-`xhttp` 由 `src/proxy/xhttp.cpp` 实现，支持 `stream-one`、`stream-up`、`packet-up` 和 `auto`，HTTP 版本随 `alpn` 选择：默认 HTTP/2（TLS 或明文 h2c，上下行请求共用一条连接的多个流），`[http/1.1]` 为 HTTP/1.1（keep-alive 连接池），`[h3]` 为 HTTP/3（需 TLS，同一 QUIC 连接上多个请求，QPACK 只用静态表）。请求伪装与 mihomo 一致：浏览器默认头、Referer 或 obfs padding（header / query / cookie，`repeat-x` 与按 HPACK Huffman 长度调整的 `tokenish`），session / seq 的 path / query / header / cookie 位置，上行数据的 body / header / cookie 位置与分块，`session-table`、`session-length`、自定义上行方法，以及 `download-settings`（下行可用不同服务器、端口、TLS 与 HTTP 版本）。`reuse-settings` 会按 mihomo 规则校验，但不做跨拨号的连接池，每次拨号使用新连接。
+`xhttp` 由 `src/proxy/xhttp.cpp` 实现，支持 `stream-one`、`stream-up`、`packet-up` 和 `auto`，HTTP 版本随 `alpn` 选择：默认 HTTP/2（TLS 或明文 h2c），`[http/1.1]` 为 HTTP/1.1，`[h3]` 为 HTTP/3（需 TLS，QPACK 只用静态表）。支持浏览器默认头、Referer 或 obfs padding（header / query / cookie，`repeat-x` 与按 HPACK Huffman 长度调整的 `tokenish`）、session / seq / 上行数据的位置与分块、`session-table`、`session-length`、自定义上行方法和 `download-settings`。
+
+`reuse-settings` 在三种 HTTP 版本上都可以跨拨号复用，支持 `max-concurrency`、`max-connections`、`c-max-reuse-times`、`h-max-request-times` 和 `h-max-reusable-secs`。和 mihomo 一样，按隧道借用次数而非每个 POST 计请求额度；独立下行使用自己的池，未覆盖的设置继承上行。连接达到寿命或次数上限后停止接收新拨号，不中断已有隧道；当前不会按 `h-keep-alive-period` 主动发后台 PING。
 GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 TLS；`mux: true` 使用单流 smux 封装，不提供跨拨号复用。
 TrustTunnel 默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道分帧传输。HTTP/2 的 TCP 和 UDP CONNECT 共享出站连接池：优先复用活跃流最少的连接，默认最多 8 条连接、达到 5 条活跃流时可扩容；支持 `max-connections`、`min-streams`、`max-streams` 和 `health-check`（7 秒间隔的认证 `_check`）。空闲连接 30 秒后回收，连接池按实际可用的 HTTP/2 连接计数，达到对端流上限时等待。HTTP/3 仍为每次 TCP 拨号和每个 UDP 关联单独建连，不支持连接池和健康检查；不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
@@ -115,11 +117,12 @@ ech-opts:
   query-server-name: ""              # 可选，改用该域名查询 HTTPS 记录
 ```
 
-- OpenSSL 3.5 没有 ECH 客户端，因此启用 ECH 时握手由内置的 TLS 1.3 客户端（`src/proxy/minitls.cpp`）完成，HPKE（RFC 9180）在 `src/proxy/hpke.cpp` 中实现。真实 SNI 和 ALPN 放在加密的内层 ClientHello 里，外层只出现 ECHConfig 的 public name。
+- TCP 上的 ECH 握手由内置的 TLS 1.3 客户端（`src/proxy/minitls.cpp`）完成，HPKE（RFC 9180）在 `src/proxy/hpke.cpp` 中实现。真实 SNI 和 ALPN 放在加密的内层 ClientHello 里，外层 SNI 是 ECHConfig 的 public name。
 - 支持 DHKEM(X25519)，KDF 为 HKDF-SHA256/384/512，AEAD 为 AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305；从 ECHConfigList 中取第一个可用的 `0xfe0d` 配置。
 - 证书按真实 SNI 校验，`skip-cert-verify` 与 `fingerprint` 照常生效。服务端未接受 ECH 时握手直接失败，不会退化为明文 SNI，也不会自动使用服务端下发的 retry configs。
 - `config` 留空时通过系统解析器查询 HTTPS 记录（类型 65）的 `ech` 参数，结果缓存一分钟；mihomo 使用自己的 DNS 设置查询。
-- 暂不支持：基于 QUIC 的协议（Hysteria、Hysteria2、TUIC、XHTTP HTTP/3）上的 ECH，ECH 与 REALITY 或客户端证书同时使用，HelloRetryRequest，以及内层 ClientHello 的扩展压缩（`ech_outer_extensions`）。
+- QUIC 在链接启用了 ECH 的 OpenSSL 4 时使用库中的 ECH 实现；OpenSSL 3.5 仍可构建 QUIC，但配置 ECH 会明确报错。已用 Hysteria2 和 TUIC v5 双向互操作验证，错误的 ECHConfig 不会回退为明文 SNI。QUIC 还支持 `certificate`、`private-key` 和 `name-cert-verify`。JLS 不与 QUIC ECH 或客户端证书叠加。
+- 内置的 TCP 握手不支持 ECH 与 REALITY 或客户端证书叠加、HelloRetryRequest、内层 ClientHello 扩展压缩（`ech_outer_extensions`）或自动重试。
 
 ## Hysteria2 与 TUIC
 
@@ -158,12 +161,13 @@ congestion-controller: cubic
 # udp-over-stream-version: 2
 ```
 
-- Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持 Salamander 和 Gecko（`obfs: gecko`；`obfs-min-packet-size` / `obfs-max-packet-size` 默认 512 / 1200 字节）。转发的 UDP 载荷支持分片与重组，单个载荷上限为 4096 字节。暂不支持 Realm。
+- Hysteria2 使用 HTTP/3 认证、双向流转发 TCP 和 QUIC DATAGRAM 转发 UDP。支持 Salamander 和 Gecko（`obfs: gecko`；`obfs-min-packet-size` / `obfs-max-packet-size` 默认 512 / 1200 字节）。转发的 UDP 载荷支持分片与重组，单个载荷上限为 4096 字节。
+- Hysteria2 的 `realm-opts` 支持 STUN 地址发现、Realm 控制端协商、UDP 打洞，并用打洞的同一个 socket 发起 QUIC。与端口跳跃互斥。控制面使用 HTTP/1.1，支持 HTTPS；暂不支持只提供 HTTP/2 的控制端及控制端专用的 `name-cert-verify`。部署时建议用启用证书校验的 HTTPS，保护控制端的 Bearer 令牌。
 - **Brutal** 使用 `down` 向服务端声明接收速率，`up` 指定上传目标，裸数字以 Mbps 计。认证成功后，若 `up` 大于零且服务端未要求自动探测，客户端按 `up` 与服务端非零接收上限的较小值启用 Brutal。控制器根据 RTT、确认包和丢包调整拥塞窗口及发包间隔，丢包补偿最多增加 25% 的发送速率。未指定上传速率或收到 `auto` 时使用 BBR。
 - **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
 - TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
 - **UDP over stream** 在 TUIC v4、v5 均可用。`udp-over-stream: true` 优先于 `udp-relay-mode`，同一 UDP 关联的多个目标共用一条可靠双向流。服务端需要支持 sing UoT。`udp-over-stream-version` 省略或设为 `0`、`1` 时使用 v1，设为 `2` 时发送 v2 首包请求。该模式不受原生 DATAGRAM 分片上限约束，丢包重传可能延迟后续数据包。
-- 每次 TCP 拨号或 UDP 关联单独建立一个 QUIC 会话，支持在同一 UDP 关联内切换目标。当前不跨拨号复用连接，不发送 0-RTT 数据，不支持 ECH 和客户端证书。测速时应计入完整握手的开销。
+- 每次 TCP 拨号或 UDP 关联单独建立一个 QUIC 会话，支持在同一 UDP 关联内切换目标。当前不跨拨号复用连接，不发送 0-RTT 数据。测速时应计入完整握手的开销。
 
 ## WireGuard
 
@@ -192,7 +196,9 @@ OpenVPN 按 mihomo 的 `transport/openvpn` 实现，连接 `dev tun` 的服务�
 
 ## Sudoku
 
-Sudoku 按 mihomo 的实现把每个字节编码成数独谜题的提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持 `table-type` 的四种取值、`custom-table` / `custom-tables`、`aead-method`（`chacha20-poly1305`、`aes-128-gcm`、`none`）、`padding-min` / `padding-max`、`enable-pure-downlink: false` 的紧凑下行，以及 legacy 模式的 HTTP 伪装（`http-mask`、`path-root`）。`key` 可以是普通口令、服务端公钥，或私钥（32 字节标量或 64 字节拆分密钥，客户端自行推导公钥）。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto`、`ws`）与 `multiplex: on` 暂不支持，配置了会明确报错。
+Sudoku 按 mihomo 的实现把字节编码成数独提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持四种 `table-type`、`custom-table` / `custom-tables`、`aead-method`、`padding-min` / `padding-max` 和紧凑下行。`key` 可以是普通口令、服务端公钥或私钥。
+
+HTTP mask 支持 `legacy`、`stream`、`poll`、`auto`、`ws`，接受平铺选项和嵌套的 `httpmask`。显式 `multiplex: on` 时多条 TCP 流共用载体，UDP 仍单独使用 UoT。HTTPS 控制面使用 HTTP/1.1；尚不支持加密 KIP 首包搭载、`multiplex: auto` 下跨拨号 HTTP 池或预连接，也不保证在下行请求意外中断后续传。
 
 ## Mieru
 
@@ -211,7 +217,7 @@ TCP 在双方完成 END 交换后复用通道；流提前关闭时先发 RESET�
 - `padding: true` 发版本 1 的会话头，并对两个方向的前 16 次读写加长度头和 256–767 字节随机填充。服务端的 `mux-option.padding` 要求填充时，未开启填充的会话会被拒绝。
 - UDP 默认也走复用会话：一条流就是一个 UDP 关联，每个包都带目标地址，可以切换目标，节点本身不需要 `udp: true`。`only-tcp: true` 时 UDP 交回节点自身的实现。
 - `brutal-opts` 在每个新会话上先做一次带宽交换，把 `down` 告诉服务端；服务端未开启或开启失败时拨号报 `brutal exchange: remote error: …`。与 Go 版一样，本地套接字设置 TCP Brutal 拥塞控制失败不影响连接，C++ 版直接跳过这一步。
-- 与 mihomo 的差异：每次拨号和每个 UDP 关联单独建立会话，流关闭即关闭会话，不做会话池，因此 `max-connections`、`min-streams` 和 `max-streams` 只做解析；`statistic` 不起作用。
+- 已验证可安全交错读写的载体（普通 TCP/TLS、Shadowsocks、VMess、VLESS、Trojan，以及使用兼容底层的 WebSocket / HTTPUpgrade）支持会话池。TCP 和 UDP 优先复用符合 `max-connections` / `min-streams` 或 `max-streams` 限额的最少活跃会话。其他载体仍按拨号建会话；不主动发空闲 PING，`statistic` 不起作用。
 
 ## ShadowQuic
 
@@ -261,7 +267,7 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 
 插件方面，`restls` 已实现（见上文）。`jls`（Shadowsocks、Snell 的插件，AnyTLS、Trojan、VMess、VLESS 的 `jls-opts`）已支持：ClientHello 与 ServerHello 的随机数按 JLS 互相认证，认证通过后不校验服务端的伪装证书，未通过时报 `tls: jls authentication failed`。
 
-传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。
+传输层方面，XHTTP HTTP/3 不支持 REALITY（与 mihomo 相同）；各传输的连接池、主动保活和 ECH 支持范围见上文。
 
 其他有意或暂时的差异：
 
@@ -290,7 +296,7 @@ ctest --test-dir build --output-on-failure -L interop
 
 - `tests/interop/test_mihomo_vision.cpp` 在本机启动独立的 VLESS 和 HTTPS 监听进程，验证 Vision + TLS、REALITY、REALITY + gRPC 和 Vision + REALITY 的 TCP、XUDP 与内层 TLS 回显。Vision 用例检查内层 TLS 1.3 的双向直传和 TLS 1.2 的普通转发，REALITY 用例检查错误公钥或 short-id 是否被拒绝。端到端用例另用签名请求检查 Vision + REALITY 的 HTTP 状态码和下载测速结果。
 - `tests/interop/test_mihomo_quic.cpp` 检查 Hysteria2 的 Brutal 限速与丢包恢复、Salamander、Gecko 和端口跳跃。TUIC v4/v5 覆盖 native、quic 和 UoT v1/v2。签名请求另验证 RTT、两次 HTTP 204、本机下载和 STUN。要对已启动的 C++ 程序执行这些签名测试，可在本机用测试令牌 `e2e-token` 和路径 `/miaospeed` 启动仅监听 `127.0.0.1` 的服务，设置 `MIAOSPEED_TEST_CPP_PORT` 后运行 `ctest --test-dir build --output-on-failure -R 'E2E.*AgainstMihomoServer'`。
-- `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器（Go crypto/tls 服务端）测试 Trojan、VLESS WebSocket、AnyTLS 上的 ECH，以及服务端不持有密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 3.5 自带的 HPKE 校验本项目的 HPKE 实现。
+- `tests/interop/test_mihomo_ech.cpp` 对配置了 `ech-key` 的 mihomo 监听器测试 Trojan、VLESS WebSocket、AnyTLS 及启用 OpenSSL 4 ECH 时的 Hysteria2、TUIC v5，并检查服务端不持有对应密钥时握手失败；`tests/unit/test_ech.cpp` 用 OpenSSL 的 HPKE 校验本项目的 HPKE 实现。
 - `tests/interop/test_mihomo_xhttp.cpp` 对 mihomo VLESS 监听器测试 XHTTP 的 h2、h2c、HTTP/1.1 三种模式、各类 placement、obfs padding 和 download-settings；其中 HTTP/3 用例需要 `scripts/build_xhttph3server.sh` 编译的服务端（mihomo 监听器不提供 HTTP/3，服务端把 mihomo `transport/xhttp` 的处理器挂到 quic-go 的 http3 服务上，再转发给 mihomo VLESS 监听器），通过 `MIAOSPEED_TEST_XHTTPH3` 指定。
 - `tests/interop/test_masque.cpp` 对 `scripts/build_masqueserver.sh` 编译的 MASQUE 服务端测试 HTTP/3 CONNECT-IP、HTTP/2、h3-l4proxy 三种模式与双向密钥校验，通过 `MIAOSPEED_TEST_MASQUE` 指定。
 - `tests/interop/test_mihomo_kcptun.cpp` 对 mihomo 带 `kcp-tun` 的 Shadowsocks 监听器测试 kcptun 的默认配置、四种模式、14 种加密、FEC 开关、snappy 开关、smux v2、错误密钥，以及双向丢包时的重传与 FEC 恢复；`tests/unit/test_kcptun.cpp` 用 klauspost/reedsolomon 生成的向量校验 Reed-Solomon 编码。

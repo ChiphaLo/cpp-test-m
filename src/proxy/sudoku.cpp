@@ -1,7 +1,7 @@
 // Sudoku, following mihomo's transport/sudoku and adapter/outbound/sudoku.
 //
 // Layers, from the TCP connection up:
-//  1. An optional fake HTTP/1.1 request header (http-mask legacy mode).
+//  1. Optional HTTP mask: legacy header, split stream/poll, or WebSocket.
 //  2. Obfuscation: every byte becomes four cells ("hints") of the 4x4
 //     sudoku grid the key assigns to it, mixed with padding bytes. The
 //     server answers either the same way ("pure" downlink) or with a packed
@@ -26,6 +26,8 @@
 #include "proxy/crypto.hpp"
 #include "proxy/go_rand.hpp"
 #include "proxy/protocols.hpp"
+#include "proxy/sudoku_http.hpp"
+#include "proxy/sudoku_mux.hpp"
 
 namespace ms::proxy {
 namespace {
@@ -629,6 +631,7 @@ constexpr unsigned char kKipServerHello = 0x02;
 constexpr unsigned char kKipOpenTcp = 0x10;
 constexpr unsigned char kKipStartUot = 0x12;
 constexpr std::uint32_t kKipFeatAll = 1 | 2 | 4 | 16;
+constexpr unsigned char kKipStartMux = 0x11;
 constexpr std::size_t kKipMaxPayload = 64 * 1024;
 
 // The obfuscated connection: puzzles on the way up, puzzles or packed
@@ -670,6 +673,7 @@ public:
 
     void close() override { raw_->close(); }
     std::string remote_address() const override { return raw_->remote_address(); }
+    bool cooperative_reads() const override { return raw_->cooperative_reads(); }
 
 private:
     StreamPtr raw_;
@@ -791,6 +795,7 @@ public:
 
     void close() override { inner_->close(); }
     std::string remote_address() const override { return inner_->remote_address(); }
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
 
 private:
     crypto::AeadPtr make(const std::string& base, std::uint32_t epoch) const {
@@ -968,14 +973,16 @@ public:
     std::string type_name() const override { return "Sudoku"; }
     bool supports_udp() const override { return true; }
 
-    std::unique_ptr<RecordStream> handshake(Deadline dl) {
-        auto raw = dial_server(server, port, dl, opts);
+    std::unique_ptr<RecordStream> handshake_mode(sudoku::HttpMaskOptions mask, Deadline dl) {
+        const bool legacy = mask.mode == "legacy";
+        auto raw = !http_mask || legacy ? dial_server(server, port, dl, opts)
+                                        : sudoku::open_http_mask(mask, server, port, seed, opts, dl);
         std::size_t idx = 0;
         const bool has_hint = tables.size() > 1;
         if (has_hint) idx = static_cast<unsigned char>(crypto::random_bytes(1)[0]) % tables.size();
         const auto& pair = tables[idx];
         std::string prefix;
-        if (http_mask) prefix = http_mask_header(addr(), path_root);
+        if (http_mask && legacy) prefix = http_mask_header(addr(), mask.path_root);
         auto obfs = std::make_unique<ObfsStream>(std::move(raw), pair, pure_downlink, padding_min, padding_max,
                                                  std::move(prefix));
         auto rc = std::make_unique<RecordStream>(std::move(obfs), method, psk_c2s, psk_s2c);
@@ -1007,8 +1014,39 @@ public:
         return rc;
     }
 
+    std::unique_ptr<RecordStream> handshake(Deadline dl) {
+        if (!http_mask || mask.mode != "auto") return handshake_mode(mask, dl);
+        auto attempt = mask;
+        attempt.mode = "stream";
+        const auto now = net::Clock::now();
+        const auto stream_deadline = now + std::min((dl - now) * 2 / 3,
+                                                   std::chrono::duration_cast<net::Clock::duration>(std::chrono::seconds(20)));
+        try {
+            return handshake_mode(attempt, stream_deadline);
+        } catch (const NetError& stream_error) {
+            attempt.mode = "poll";
+            try {
+                return handshake_mode(attempt, dl);
+            } catch (const NetError& poll_error) {
+                throw NetError(poll_error.kind(), std::string("sudoku: auto HTTP mask: stream: ") +
+                                                    stream_error.what() + "; poll: " + poll_error.what());
+            }
+        }
+    }
+
     StreamPtr dial(const std::string& h, std::uint16_t p, Deadline dl) override {
         if (h.size() > 255) fail("sudoku: domain too long");
+        if (multiplex) {
+            const auto target = socks_addr(h, p);
+            for (int attempt = 0;; ++attempt) {
+                auto session = mux_session(dl);
+                try {
+                    return sudoku::open_mux_stream(session, target, dl);
+                } catch (const NetError&) {
+                    if (attempt != 0 || sudoku::mux_session_alive(session) || net::Clock::now() >= dl) throw;
+                }
+            }
+        }
         auto rc = handshake(dl);
         write_kip(*rc, kKipOpenTcp, socks_addr(h, p), dl);
         return rc;
@@ -1021,10 +1059,26 @@ public:
     }
 
     Opts opts;
-    std::string seed, user_hash, method = "chacha20-poly1305", psk_c2s, psk_s2c, path_root;
+    std::string seed, user_hash, method = "chacha20-poly1305", psk_c2s, psk_s2c;
+    sudoku::HttpMaskOptions mask;
     std::vector<sudoku::TablePair> tables;
     int padding_min = 10, padding_max = 30;
     bool pure_downlink = true, http_mask = true;
+    bool multiplex = false;
+
+private:
+    sudoku::MuxSessionPtr mux_session(Deadline dl) {
+        std::unique_lock lock(mux_mu_, std::defer_lock);
+        if (!lock.try_lock_until(dl)) throw NetError(NetError::Kind::Timeout, "sudoku: mux dial deadline");
+        if (!sudoku::mux_session_alive(mux_)) {
+            auto rc = handshake(dl);
+            write_kip(*rc, kKipStartMux, {}, dl);
+            mux_ = sudoku::start_mux_session(std::move(rc));
+        }
+        return mux_;
+    }
+    std::timed_mutex mux_mu_;
+    sudoku::MuxSessionPtr mux_;
 };
 
 bool valid_path_root(const std::string& v) {
@@ -1082,6 +1136,8 @@ OutboundPtr make_sudoku(const Opts& o, std::string& err) {
         bool disable_mask = o.has("http-mask") ? !o.boolean("http-mask") : false;
         std::string mask_mode = o.str("http-mask-mode", "legacy");
         if (mask_mode.empty()) mask_mode = "legacy";
+        bool mask_tls = o.boolean("http-mask-tls");
+        std::string mask_host = trim(o.str("http-mask-host"));
         std::string path_root = trim(o.str("path-root"));
         std::string multiplex = "off";
         if (const auto m = trim(o.str("multiplex")); !m.empty()) multiplex = m;
@@ -1089,6 +1145,8 @@ OutboundPtr make_sudoku(const Opts& o, std::string& err) {
         if (const Opts hm = o.sub("httpmask"); hm.valid()) {
             disable_mask = hm.boolean("disable");
             if (const auto m = hm.str("mode"); !m.empty()) mask_mode = m;
+            mask_tls = hm.boolean("tls");
+            mask_host = trim(hm.str("host"));
             if (const auto pr = trim(hm.str("path-root")); !pr.empty()) path_root = pr;
             if (const auto m = trim(hm.str("multiplex")); !m.empty()) multiplex = m;
         }
@@ -1104,11 +1162,9 @@ OutboundPtr make_sudoku(const Opts& o, std::string& err) {
         multiplex = lower(multiplex);
         if (multiplex != "off" && multiplex != "auto" && multiplex != "on")
             throw std::runtime_error("invalid multiplex: \"" + multiplex + "\", must be one of: off, auto, on");
-        if (multiplex == "on") throw std::runtime_error("sudoku multiplex on is not supported yet");
-        if (!disable_mask && mask_mode != "legacy")
-            throw std::runtime_error("sudoku http-mask-mode " + mask_mode + " is not supported yet");
+        ob->multiplex = multiplex == "on";
         ob->http_mask = !disable_mask;
-        ob->path_root = path_root;
+        ob->mask = {mask_mode, path_root, mask_host, mask_tls};
 
         const std::string method = o.str("aead-method", "chacha20-poly1305");
         if (method != "aes-128-gcm" && method != "chacha20-poly1305" && method != "none")

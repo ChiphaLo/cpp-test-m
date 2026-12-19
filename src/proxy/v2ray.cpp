@@ -69,6 +69,7 @@ net::Endpoint parse_address(std::string_view addr) {
 
 class VlessStream final : public EarlyStream {
 public:
+    bool cooperative_reads() const override { return inner_->cooperative_reads(); }
     VlessStream(StreamPtr s, const std::string& id, V2Command cmd, const std::string& dst, bool vision, Deadline dl)
         : EarlyStream(std::move(s)) {
         // Length-prefixed protobuf Addons. The udp443 suffix is local only.
@@ -287,7 +288,8 @@ public:
         if (!mode.empty() && mode != "REALITY" && !tls_.enabled) fail(mode + " requires TLS");
         if (mkcp && tls_.security) fail(mode + " only supports TCP transports");
         if (network_ == "xhttp")
-            xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_);
+            xhttp_ = std::make_unique<xhttp::Client>(
+                xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_));
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");
         if (tls_.reality.enabled && network_ == "ws") fail("VLESS REALITY does not support WebSocket");
 
@@ -333,11 +335,11 @@ public:
     bool supports_udp() const override { return udp_; }
     StreamPtr dial(const std::string& host, std::uint16_t p, Deadline dl) override {
         const auto dst = address(host, p);
-        return connect(open_transport(opts_, server, port, tls_, network_, dl), dst, V2Command::Tcp, dl);
+        return connect(open(dl), dst, V2Command::Tcp, dl);
     }
     PacketConnPtr listen_packet(Deadline dl) override {
         if (!udp_) return Outbound::listen_packet(dl);
-        auto s = open_transport(opts_, server, port, tls_, network_, dl);
+        auto s = open(dl);
         if (xudp_) return std::make_unique<Xudp>(connect(std::move(s), {}, V2Command::Mux, dl));
         if (packet_addr_)
             return std::make_unique<PacketAddr>(
@@ -346,6 +348,10 @@ public:
     }
 
 private:
+    StreamPtr open(Deadline dl) const {
+        return xhttp_ ? xhttp_->dial(dl) : open_transport(opts_, server, port, tls_, network_, dl);
+    }
+
     StreamPtr connect(StreamPtr s, const std::string& dst, V2Command cmd, Deadline dl) const {
         if (!vless_) return vmess_stream(std::move(s), id_, cipher_, dst, cmd, dl, global_padding_);
         auto* tls = dynamic_cast<net::TlsConn*>(s.get());
@@ -360,6 +366,7 @@ private:
     bool vless_, udp_, xudp_, packet_addr_, vision_ = false, global_padding_ = false;
     std::string id_, network_, cipher_;
     TlsConfig tls_;
+    std::unique_ptr<xhttp::Client> xhttp_;
 };
 
 }  // namespace
