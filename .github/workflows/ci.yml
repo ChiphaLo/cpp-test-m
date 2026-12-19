@@ -8,13 +8,16 @@ jobs:
   build-and-test:
     runs-on: ubuntu-24.04
     # Debian 13 provides OpenSSL 3.5's QUIC TLS callbacks.
-    container: debian:trixie
+    # NET_ADMIN and /dev/net/tun let the OpenVPN interop server create its tun device.
+    container:
+      image: debian:trixie
+      options: --cap-add=NET_ADMIN --device=/dev/net/tun
     steps:
       - name: Install dependencies
         run: |
           apt-get update
           apt-get install -y git ca-certificates curl build-essential cmake ninja-build libssl-dev zlib1g-dev \
-            libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev libnghttp2-dev libssh2-1-dev
+            libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev libnghttp2-dev libssh2-1-dev openvpn
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
@@ -48,4 +51,5 @@ jobs:
           MIAOSPEED_TEST_WGSERVER: ${{ runner.temp }}/wgserver
           MIAOSPEED_TEST_MIUSERVER: ${{ runner.temp }}/miuserver
           MIAOSPEED_TEST_XHTTPH3: ${{ runner.temp }}/xhttph3server
+          MIAOSPEED_TEST_OPENVPN: /usr/sbin/openvpn
         run: ctest --test-dir build --output-on-failure -L interop -j4

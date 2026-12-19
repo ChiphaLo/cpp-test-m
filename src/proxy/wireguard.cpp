@@ -788,53 +788,9 @@ private:
         return dev_;
     }
 
-    // DNS over UDP through the tunnel, as mihomo's remote-dns-resolve.
     std::vector<std::string> tunnel_lookup(Device& dev, const std::string& host, Deadline dl) {
-        std::vector<std::string> out;
-        auto conn = dev.nic().udp_open();
-        for (const auto& server : cfg_.dns) {
-            std::string ip = server;
-            std::uint16_t port = 53;
-            if (ip.size() > 2 && ip.front() == '[') {
-                const auto close = ip.find(']');
-                if (close != std::string::npos && close + 2 < ip.size() && ip[close + 1] == ':')
-                    port = static_cast<std::uint16_t>(std::atoi(ip.c_str() + close + 2));
-                ip = ip.substr(1, close - 1);
-            } else if (std::count(ip.begin(), ip.end(), ':') == 1) {
-                port = static_cast<std::uint16_t>(std::atoi(ip.c_str() + ip.find(':') + 1));
-                ip = ip.substr(0, ip.find(':'));
-            }
-            try {
-                dev.ready_for(ip, dl);
-            } catch (const NetError&) {
-                continue;
-            }
-            for (std::uint16_t qtype : {std::uint16_t{1}, std::uint16_t{28}}) {
-                if ((qtype == 1 && !dev.nic().has_ip4()) || (qtype == 28 && !dev.nic().has_ip6())) continue;
-                const auto id = static_cast<std::uint16_t>(crypto::random_u64());
-                const std::string q = net::dns_build_query(host, qtype, id);
-                for (int attempt = 0; attempt < 2; ++attempt) {
-                    try {
-                        conn->send_to(q.data(), q.size(), {ip, port}, dl);
-                        std::string buf(4096, '\0');
-                        net::Endpoint from;
-                        const auto wait = std::min(dl, net::after_ms(2000));
-                        const auto n = conn->recv_from(buf.data(), buf.size(), from, wait);
-                        buf.resize(n);
-                        if (buf.size() < 2 || ((static_cast<unsigned char>(buf[0]) << 8) |
-                                               static_cast<unsigned char>(buf[1])) != id)
-                            continue;
-                        net::dns_parse_answers(buf, qtype, out);
-                        break;
-                    } catch (const NetError& e) {
-                        if (!e.timeout() || net::Clock::now() >= dl) break;
-                    }
-                }
-            }
-            if (!out.empty()) break;
-        }
-        conn->close();
-        return out;
+        return netstack::tunnel_dns_lookup(dev.nic(), cfg_.dns, host, dl,
+                                           [&](const std::string& ip) { dev.ready_for(ip, dl); });
     }
 
     Config cfg_;

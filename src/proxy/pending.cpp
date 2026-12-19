@@ -25,6 +25,5 @@ OutboundPtr make_tuic(const Opts&, std::string& err) {
 #endif
 MS_PENDING(make_shadowquic, "ShadowQuic")
 MS_PENDING(make_masque, "Masque")
-MS_PENDING(make_openvpn, "OpenVPN")
 
 }  // namespace ms::proxy

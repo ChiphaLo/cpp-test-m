@@ -167,6 +167,19 @@ congestion-controller: cubic
 
 WireGuard 在进程内完成 Noise IK 握手和数据加解密，隧道里的 TCP 与 UDP 由内置的 lwIP 用户态协议栈承载，不需要 TUN 设备或 root 权限。支持单个对端或 `peers` 列表（按 `allowed-ips` 最长前缀选对端）、`pre-shared-key`、`reserved`（三个数字或 base64，用于 WARP）、`mtu`（默认 1408）、`persistent-keepalive`、`ip` 与 `ipv6`。设置 `remote-dns-resolve: true` 和 `dns` 时，域名经隧道内的 DNS 服务器解析，否则用本机解析。密钥轮换和 cookie 回应按协议处理。暂不支持 `amnezia-wg-option`，配置了会明确报错。
 
+## OpenVPN
+
+OpenVPN 按 mihomo 的 `transport/openvpn` 实现，连接 `dev tun` 的服务端，`proto` 可为 `udp` 或 `tcp`。控制通道在进程内完成可靠传输、TLS 握手（校验服务端证书链到 `ca`，且证书须允许 serverAuth，不校验主机名）和 key method 2 密钥交换；隧道里的 TCP 与 UDP 同样由内置的 lwIP 协议栈承载，不需要 TUN 设备或 root 权限。
+
+- **认证**：客户端证书（`cert` + `key`）、`username` / `password`，或两者同时使用。服务端下发的 `auth-token` 会用于之后的重协商。
+- **控制通道保护**：`tls-auth`（配合 `key-direction`，HMAC 算法跟随 `auth`）、`tls-crypt`、`tls-crypt-v2`。
+- **数据通道**：AES-128/192/256-GCM、CHACHA20-POLY1305，以及 AES-CBC 配 `auth` 的 HMAC（MD5、SHA1、SHA256、SHA384、SHA512）。`data-ciphers` 与 `data-ciphers-fallback` 参与协商，服务端下发 `peer-id` 时使用 P_DATA_V2。
+- **comp-lzo**：`comp-lzo: yes` 时按其分帧发送不压缩的数据，能解压服务端发来的 LZO 数据。不支持 `compress` / LZ4。
+- **保活与重协商**：`ping` 未设置时按服务端下发的 `ping` 发保活包，`ping-restart` 超时后断开，下次拨号重新握手。服务端发起的密钥重协商（`reneg-sec`）不中断传输，旧密钥在 `tran-window`（默认 60 秒）内继续用于接收。客户端不主动发起重协商，与 mihomo 相同。
+- `remote-dns-resolve: true` 和 `dns` 时经隧道内的 DNS 解析域名。`ip-stack` 只校验取值，统一使用 lwIP。
+
+注意 OpenVPN 服务端的 `auth` 默认是 SHA1，而这里（与 mihomo 一样）默认 SHA256；使用 `tls-auth` 或 CBC 时两边需写成同一个值。
+
 ## Sudoku
 
 Sudoku 按 mihomo 的实现把每个字节编码成数独谜题的提示格，再在其上跑带纪元换钥的 AEAD 记录层和 X25519 握手，TCP 与 UDP（经流内 UoT）都可用。支持 `table-type` 的四种取值、`custom-table` / `custom-tables`、`aead-method`（`chacha20-poly1305`、`aes-128-gcm`、`none`）、`padding-min` / `padding-max`、`enable-pure-downlink: false` 的紧凑下行，以及 legacy 模式的 HTTP 伪装（`http-mask`、`path-root`）。`key` 可以是普通口令、服务端公钥，或私钥（32 字节标量或 64 字节拆分密钥，客户端自行推导公钥）。HTTP 隧道模式（`http-mask-mode` 为 `stream`、`poll`、`auto`、`ws`）与 `multiplex: on` 暂不支持，配置了会明确报错。
@@ -190,7 +203,7 @@ Miu 按 mihomo 的 `transport/miu` 实现。每条连接是一条 TLS 1.3 通道
 
 ## 未实现与已知差异
 
-运行时不需要外部 mihomo 进程。尚未实现的协议为 OpenVPN、ShadowQuic 和 Masque，列在
+运行时不需要外部 mihomo 进程。尚未实现的协议为 ShadowQuic 和 Masque，列在
 [`src/proxy/pending.cpp`](src/proxy/pending.cpp)，相应节点无法建立连接。
 
 传输层方面，sing-mux 不做会话池（见上文）；XHTTP 不做 `reuse-settings` 连接池，HTTP/3 不支持 REALITY（与 mihomo 相同）。ECH 仅用于基于 TCP 的 TLS，QUIC 协议配置 ECH 时会明确报错。

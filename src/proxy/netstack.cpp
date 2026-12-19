@@ -20,6 +20,7 @@
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
+#include "net/dns.hpp"
 #include "proxy/crypto.hpp"
 
 extern "C" {
@@ -552,6 +553,58 @@ PacketConnPtr NicImpl::udp_open(std::shared_ptr<void> keepalive) {
 
 NicPtr Nic::create(Output output, const std::string& ip4, const std::string& ip6, int mtu) {
     return std::make_shared<NicImpl>(std::move(output), ip4, ip6, mtu);
+}
+
+std::vector<std::string> tunnel_dns_lookup(Nic& nic, const std::vector<std::string>& servers,
+                                           const std::string& host, Deadline dl,
+                                           const std::function<void(const std::string& ip)>& before) {
+    std::vector<std::string> out;
+    auto conn = nic.udp_open();
+    for (const auto& server : servers) {
+        std::string ip = server;
+        std::uint16_t port = 53;
+        if (ip.size() > 2 && ip.front() == '[') {
+            const auto close = ip.find(']');
+            if (close != std::string::npos && close + 2 < ip.size() && ip[close + 1] == ':')
+                port = static_cast<std::uint16_t>(std::atoi(ip.c_str() + close + 2));
+            ip = ip.substr(1, close - 1);
+        } else if (std::count(ip.begin(), ip.end(), ':') == 1) {
+            port = static_cast<std::uint16_t>(std::atoi(ip.c_str() + ip.find(':') + 1));
+            ip = ip.substr(0, ip.find(':'));
+        }
+        if (before) {
+            try {
+                before(ip);
+            } catch (const NetError&) {
+                continue;
+            }
+        }
+        for (std::uint16_t qtype : {std::uint16_t{1}, std::uint16_t{28}}) {
+            if ((qtype == 1 && !nic.has_ip4()) || (qtype == 28 && !nic.has_ip6())) continue;
+            const auto id = static_cast<std::uint16_t>(crypto::random_u64());
+            const std::string q = net::dns_build_query(host, qtype, id);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                try {
+                    conn->send_to(q.data(), q.size(), {ip, port}, dl);
+                    std::string buf(4096, '\0');
+                    net::Endpoint from;
+                    const auto wait = std::min(dl, net::after_ms(2000));
+                    const auto n = conn->recv_from(buf.data(), buf.size(), from, wait);
+                    buf.resize(n);
+                    if (buf.size() < 2 ||
+                        ((static_cast<unsigned char>(buf[0]) << 8) | static_cast<unsigned char>(buf[1])) != id)
+                        continue;
+                    net::dns_parse_answers(buf, qtype, out);
+                    break;
+                } catch (const NetError& e) {
+                    if (!e.timeout() || net::Clock::now() >= dl) break;
+                }
+            }
+        }
+        if (!out.empty()) break;
+    }
+    conn->close();
+    return out;
 }
 
 }  // namespace ms::proxy::netstack

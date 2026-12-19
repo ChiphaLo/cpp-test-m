@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "net/stream.hpp"
 
@@ -40,5 +41,13 @@ public:
     virtual void shutdown() = 0;
 };
 using NicPtr = std::shared_ptr<Nic>;
+
+// DNS over UDP through the tunnel (mihomo's remote-dns-resolve with `dns`):
+// asks each server ("ip", "ip:port" or "[ip6]:port") in turn for A and AAAA
+// records in the families the interface has. `before` runs ahead of each
+// server and may throw NetError to skip it.
+std::vector<std::string> tunnel_dns_lookup(Nic& nic, const std::vector<std::string>& servers,
+                                           const std::string& host, Deadline dl,
+                                           const std::function<void(const std::string& ip)>& before = {});
 
 }  // namespace ms::proxy::netstack
