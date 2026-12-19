@@ -14,9 +14,9 @@ const std::string kWsOut = ", network: ws, ws-opts: {path: /echo}";
 const std::string kGrpcIn = kTlsIn + ", grpc-service-name: echo";
 const std::string kGrpcOut = kTlsOut + ", network: grpc, grpc-opts: {grpc-service-name: echo}";
 
-// A single echo target would also pass if the outbound ignored XUDP and
+// A single echo target would also pass if the outbound ignored the encoding and
 // pinned the connection to the first destination.
-void check_xudp_destinations(const std::string& listener, const std::string& proxy) {
+void check_udp_destinations(const std::string& listener, const std::string& proxy) {
     if (!interop::mihomo_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_MIHOMO not set";
     const auto port = std::to_string(interop::free_port());
     interop::MihomoServer server({interop::replace_all(listener, "{PORT}", port)});
@@ -31,7 +31,7 @@ void check_xudp_destinations(const std::string& listener, const std::string& pro
         auto pc = ob->listen_packet(dl);
         ASSERT_TRUE(pc);
         for (auto target : {first.port(), second.port(), first.port()}) {
-            const std::string message = "xudp-" + std::to_string(target);
+            const std::string message = "udp-" + std::to_string(target);
             pc->send_to(message.data(), message.size(), {"127.0.0.1", target}, dl);
             char buf[128];
             ms::net::Endpoint from;
@@ -61,7 +61,11 @@ TEST(MihomoVmess, Aes128Gcm) {
 }
 
 TEST(MihomoVmess, XudpDestinations) {
-    check_xudp_destinations(kVmessIn + "}", kVmessOut + "auto, packet-encoding: xudp}");
+    check_udp_destinations(kVmessIn + "}", kVmessOut + "auto, packet-encoding: xudp}");
+}
+
+TEST(MihomoVmess, PacketAddrDestinations) {
+    check_udp_destinations(kVmessIn + "}", kVmessOut + "auto, packet-encoding: packet}");
 }
 
 TEST(MihomoVmess, ChaCha20Poly1305) {
@@ -94,7 +98,11 @@ TEST(MihomoVless, Tcp) {
 }
 
 TEST(MihomoVless, XudpDestinations) {
-    check_xudp_destinations(kVlessIn + ", allow-insecure: true}", kVlessOut + "}");
+    check_udp_destinations(kVlessIn + ", allow-insecure: true}", kVlessOut + "}");
+}
+
+TEST(MihomoVless, PacketAddrDestinations) {
+    check_udp_destinations(kVlessIn + ", allow-insecure: true}", kVlessOut + ", packet-encoding: packetaddr}");
 }
 
 TEST(MihomoVless, Tls) {

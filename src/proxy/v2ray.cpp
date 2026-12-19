@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 
 #include <algorithm>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -133,6 +134,81 @@ private:
     net::Endpoint peer_;
 };
 
+// packetaddr (sing-vmess) runs ordinary UDP to this special destination
+// and prefixes each datagram with [family][IP][big-endian port].
+constexpr char kPacketAddrHost[] = "sp.packet-addr.v2fly.arpa";
+
+class PacketAddr final : public net::PacketConn {
+public:
+    PacketAddr(StreamPtr s, bool vless) : stream_(std::move(s)), vless_(vless) {}
+
+    void send_to(const void* buf, std::size_t n, const net::Endpoint& to, Deadline dl) override {
+        if (!stream_) fail("packetaddr: closed UDP connection");
+        char ip[16];
+        auto host = to.host;
+        if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+            host = host.substr(1, host.size() - 2);
+        std::size_t ip_len;
+        if (host.find('\0') != std::string::npos) fail("packetaddr: invalid destination");
+        if (inet_pton(AF_INET, host.c_str(), ip) == 1) ip_len = 4;
+        else if (inet_pton(AF_INET6, host.c_str(), ip) == 1) ip_len = 16;
+        else fail("packetaddr: fqdn unsupported");
+        const auto header_len = ip_len + 3;
+        const std::size_t limit = vless_ ? 65535 : kVmessWriteChunk;
+        if (n > limit - header_len) fail("packetaddr: packet too large");
+        std::string frame;
+        frame.reserve(n + header_len + (vless_ ? 2 : 0));
+        if (vless_) put_be16(frame, static_cast<std::uint16_t>(n + header_len));
+        frame += ip_len == 4 ? '\x01' : '\x02';
+        frame.append(ip, ip_len);
+        put_be16(frame, to.port);
+        if (n) frame.append(static_cast<const char*>(buf), n);
+        stream_->write_all(frame, dl);
+    }
+
+    std::size_t recv_from(void* buf, std::size_t n, net::Endpoint& from, Deadline dl) override {
+        if (!stream_) fail("packetaddr: closed UDP connection");
+        if (failed_) fail("packetaddr: invalid receive state");
+        std::string frame;
+        if (vless_) {
+            char length[2];
+            // A deadline before the next packet starts does not lose framing.
+            stream_->read_exact(length, 1, dl);
+            failed_ = true;
+            stream_->read_exact(length + 1, 1, dl);
+            frame.resize(be16(length));
+            stream_->read_exact(frame.data(), frame.size(), dl);
+            failed_ = false;
+        } else {
+            frame.resize(65535);
+            const auto got = stream_->read_some(frame.data(), frame.size(), dl);
+            if (!got) throw NetError(NetError::Kind::Closed, "packetaddr: UDP connection closed");
+            frame.resize(got);
+        }
+        if (frame.empty() || (frame[0] != 1 && frame[0] != 2)) fail("packetaddr: invalid address family");
+        const std::size_t ip_len = frame[0] == 1 ? 4 : 16;
+        const auto header_len = ip_len + 3;
+        if (frame.size() < header_len) fail("packetaddr: truncated address");
+        char ip[INET6_ADDRSTRLEN];
+        if (!inet_ntop(ip_len == 4 ? AF_INET : AF_INET6, frame.data() + 1, ip, sizeof ip))
+            fail("packetaddr: invalid address");
+        from = {ip, be16(frame.data() + 1 + ip_len)};
+        const auto size = std::min(n, frame.size() - header_len);
+        if (size) std::memcpy(buf, frame.data() + header_len, size);
+        return size;
+    }
+
+    void close() override {
+        if (stream_) stream_->close();
+        stream_.reset();
+    }
+
+private:
+    StreamPtr stream_;
+    bool vless_;
+    bool failed_ = false;
+};
+
 // A single mux.cool session with per-datagram addressing (sing-vmess XUDP).
 class Xudp final : public net::PacketConn {
 public:
@@ -214,10 +290,12 @@ public:
         if (tls_.reality.enabled && (!vless || !tls_.enabled)) fail("REALITY requires VLESS with tls: true");
         if (tls_.reality.enabled && network_ == "ws") fail("VLESS REALITY does not support WebSocket");
 
-        const auto packet = lower(o.str("packet-encoding"));
-        if (o.boolean("packet-addr") || (!packet.empty() && packet != "xudp"))
-            fail("unsupported packet encoding");
-        xudp_ = vless || packet == "xudp" || o.boolean("xudp");
+        const auto packet = o.str("packet-encoding");
+        const bool packet_addr_alias = packet == "packetaddr" || packet == "packet";
+        packet_addr_ = packet_addr_alias || o.boolean("packet-addr");
+        xudp_ = o.boolean("xudp") || (!vless && packet == "xudp") || (vless && !packet_addr_);
+        if (vless && packet_addr_alias) xudp_ = false;
+        if (xudp_) packet_addr_ = false;
 
         if (vless) {
             const auto flow = o.str("flow");
@@ -260,6 +338,9 @@ public:
         if (!udp_) return Outbound::listen_packet(dl);
         auto s = open_transport(opts_, server, port, tls_, network_, dl);
         if (xudp_) return std::make_unique<Xudp>(connect(std::move(s), {}, V2Command::Mux, dl));
+        if (packet_addr_)
+            return std::make_unique<PacketAddr>(
+                connect(std::move(s), address(kPacketAddrHost, 443), V2Command::Udp, dl), vless_);
         return std::make_unique<VmessPackets>(std::move(s), id_, cipher_);
     }
 
@@ -275,7 +356,7 @@ private:
         return std::make_unique<VisionStream>(std::move(vl), *tls, id_);
     }
     Opts opts_;
-    bool vless_, udp_, xudp_, vision_ = false;
+    bool vless_, udp_, xudp_, packet_addr_, vision_ = false;
     std::string id_, network_, cipher_;
     TlsConfig tls_;
 };

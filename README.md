@@ -78,7 +78,7 @@ VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`rest
 
 STUN 映射测试需要切换目标地址。VMess 单目标模式下切换会报错，建议为支持 XUDP 的节点显式开启该模式。
 VMess 加密数据流每个方向最多使用 65536 个分块，达到上限后停止收发该方向的数据，避免重用 nonce。
-目前不支持旧版 VMess、`global-padding`、`authenticated-length` 或 packetaddr。`smux` 见下文 sing-mux 一节。
+VMess 和 VLESS 都支持 `packet-encoding: packetaddr`（也可写作 `packet` 或设置 `packet-addr: true`）：同一个 UDP 关联可以收发多个 IP 目标，域名不能直接写入 packetaddr 帧。两者仍支持 XUDP。旧版 VMess、`global-padding` 和 `authenticated-length` 尚不支持。`smux` 见下文 sing-mux 一节。
 
 ### VLESS Vision 与 REALITY
 
@@ -226,7 +226,7 @@ Masque 按 mihomo 的 `transport/masque` 实现 Cloudflare WARP 的 MASQUE 接�
 
 - `network` 留空或为 `h3`：HTTP/3 扩展 CONNECT（`:protocol cf-connect-ip`），先通告全部路由，IP 包放在上下文 ID 为 0 的 HTTP 数据报里。
 - `network: h2`：TCP 上 TLS 的 HTTP/2 CONNECT（`cf-connect-proto: cf-connect-ip`），IP 包放在类型 0 的 DATAGRAM capsule 里。
-- `network: h3-l4proxy`：每次拨号对 `consumer-masque-proxy.cloudflareclient.com` 发一个普通 HTTP/3 CONNECT，不支持 UDP。
+- `network: h3-l4proxy`：每次拨号对 `consumer-masque-proxy.cloudflareclient.com` 发一个普通 HTTP/3 CONNECT；和当前对照的 mihomo 版本一样，不支持 UDP。
 - 前两种模式下，隧道内的 TCP、UDP 由内置 lwIP 协议栈承载（`ip` / `ipv6` 为本端地址，`mtu` 默认 1280，并按 QUIC 数据报能装下的大小取小）；与 mihomo 一样一条隧道供所有拨号共用，断开后下次拨号重建。`remote-dns-resolve` 与 `dns` 生效。
 - QUIC 数据报不重传，quic-go 服务端也只为应用排队 128 个，lwIP 又不做发送节奏控制，因此 HTTP/3 隧道每毫秒最多发 32 个包，避免突发丢包让 TCP 等待重传超时。
 - `ip-stack` 只校验取值；`cwnd`、`bbr-profile` 只做解析，`congestion-controller` 取 `cubic`、`new_reno`、`bbr`。

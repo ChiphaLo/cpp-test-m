@@ -57,7 +57,7 @@ TEST(V2Ray, ParsesNodeOptionsWithoutNetworkAccess) {
     for (auto options : {"vmess", "vless", "vmess, uuid: user, alterId: 1", "vmess, uuid: user, cipher: aes-128-cfb",
                          "vmess, uuid: user, authenticated-length: true", "vmess, uuid: user, global-padding: true",
                          "vless, uuid: user, flow: xtls-rprx-vision", "vless, uuid: user, encryption: invalid",
-                         "vless, uuid: user, packet-encoding: packetaddr", "vless, uuid: user, network: invalid",
+                         "vless, uuid: user, network: invalid",
                          "vless, uuid: user, tls: true, ech-opts: {enable: true, config: '!!!'}",
                          "vless, uuid: user, tls: true, reality-opts: {public-key: abc}"}) {
         SCOPED_TRACE(options);
@@ -155,6 +155,48 @@ TEST(Vless, XudpConsumesTruncatedDatagramsAndRejectsBadMetadata) {
     ASSERT_EQ(pc->recv_from(buf, sizeof buf, from, dl), 2u);
     EXPECT_EQ(std::string(buf, 2), "ok");
     EXPECT_EQ(from.host, "127.0.0.2");
+    EXPECT_EQ(from.port, 54);
+    EXPECT_THROW(pc->recv_from(buf, sizeof buf, from, dl), net::NetError);
+}
+
+TEST(Vless, PacketAddrWireFramingAcrossAddressFamilies) {
+    testsupport::TestServer server([](net::Stream& s) {
+        const auto dl = net::after_ms(3000);
+        constexpr std::string_view destination = "sp.packet-addr.v2fly.arpa";
+        std::string request(23 + destination.size(), '\0');
+        s.read_exact(request.data(), request.size(), dl);
+        EXPECT_EQ(proxy::crypto::hex(std::string_view(request).substr(17, 6)), "000201bb0219");
+        EXPECT_EQ(request.substr(23), destination);
+        char first[10], second[22];
+        s.read_exact(first, sizeof first, dl);
+        s.read_exact(second, sizeof second, dl);
+        EXPECT_EQ(proxy::crypto::hex({first, sizeof first}), "0008017f000001003578");
+        EXPECT_EQ(proxy::crypto::hex({second, sizeof second}), "00140220010db8000000000000000000000001003679");
+        std::string response;
+        ASSERT_TRUE(proxy::crypto::unhex("0000"                  // VLESS response
+                                        "000c017f000001003568656c6c6f"
+                                        "00140220010db8000000000000000000000001003679"
+                                        "0003010000", response));
+        s.write_all(response, dl);
+    });
+    std::string err;
+    auto ob = node(server.port(), "vless, uuid: user, udp: true, packet-addr: true", err);
+    ASSERT_TRUE(ob) << err;
+    const auto dl = net::after_ms(3000);
+    auto pc = ob->listen_packet(dl);
+    EXPECT_THROW(pc->send_to("x", 1, {"example.com", 53}, dl), net::NetError);
+    EXPECT_THROW(pc->send_to("x", 65535, {"127.0.0.1", 53}, dl), net::NetError);
+    pc->send_to("x", 1, {"127.0.0.1", 53}, dl);
+    pc->send_to("y", 1, {"[2001:db8::1]", 54}, dl);
+    char buf[2];
+    net::Endpoint from;
+    ASSERT_EQ(pc->recv_from(buf, sizeof buf, from, dl), 2u);
+    EXPECT_EQ(std::string(buf, 2), "he");
+    EXPECT_EQ(from.host, "127.0.0.1");
+    EXPECT_EQ(from.port, 53);
+    ASSERT_EQ(pc->recv_from(buf, sizeof buf, from, dl), 1u);
+    EXPECT_EQ(buf[0], 'y');
+    EXPECT_EQ(from.host, "2001:db8::1");
     EXPECT_EQ(from.port, 54);
     EXPECT_THROW(pc->recv_from(buf, sizeof buf, from, dl), net::NetError);
 }
