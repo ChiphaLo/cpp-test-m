@@ -6,6 +6,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/core_names.h>
 #include <openssl/x509v3.h>
 
 #include <algorithm>
@@ -37,6 +38,89 @@ const Suite kSuites[] = {
     {0x1302, "aes-256-gcm", "SHA384", 32, 48},
     {0x1303, "chacha20-poly1305", "SHA256", 32, 32},
 };
+
+// TLS 1.2 ECDHE AEAD suites (the ones the hello offers).
+struct Suite12 {
+    std::uint16_t id;
+    const char* aead;
+    const char* md;
+    std::size_t key_len, iv_len;
+    bool gcm;
+};
+const Suite12 kSuites12[] = {
+    {0xc02b, "aes-128-gcm", "SHA256", 16, 4, true},       {0xc02f, "aes-128-gcm", "SHA256", 16, 4, true},
+    {0xc02c, "aes-256-gcm", "SHA384", 32, 4, true},       {0xc030, "aes-256-gcm", "SHA384", 32, 4, true},
+    {0xcca9, "chacha20-poly1305", "SHA256", 32, 12, false}, {0xcca8, "chacha20-poly1305", "SHA256", 32, 12, false},
+};
+
+Bytes prf12(const char* md, const Bytes& secret, const std::string& label, const Bytes& seed, std::size_t len) {
+    const Bytes ls = label + seed;
+    Bytes out, a = ls;
+    while (out.size() < len) {
+        a = crypto::hmac(md, secret, a);
+        out += crypto::hmac(md, secret, a + ls);
+    }
+    out.resize(len);
+    return out;
+}
+
+// One direction of TLS 1.2 record protection.
+struct Aead12 {
+    crypto::AeadPtr key;
+    Bytes iv;
+    bool gcm = false;
+    std::uint64_t seq = 0;
+    Bytes nonce(std::string_view explicit_nonce) const {
+        if (gcm) return iv + Bytes(explicit_nonce);
+        Bytes n = iv;
+        for (int i = 0; i < 8; ++i) n[11 - i] = static_cast<char>(n[11 - i] ^ static_cast<char>(seq >> (8 * i)));
+        return n;
+    }
+    Bytes aad(std::uint8_t type, std::size_t len) const {
+        Bytes a;
+        put_be64(a, seq);
+        a.push_back(static_cast<char>(type));
+        put_be16(a, 0x0303);
+        put_be16(a, static_cast<std::uint16_t>(len));
+        return a;
+    }
+};
+
+// Ephemeral ECDHE key for a TLS 1.2 ServerKeyExchange group.
+Bytes ecdhe12(unsigned group, const Bytes& peer, Bytes& pub) {
+    if (group == 0x001d) {
+        const auto kp = crypto::x25519_generate();
+        pub = kp.pub;
+        Bytes s = peer.size() == 32 ? crypto::x25519_shared(kp.priv, peer) : Bytes();
+        if (s.empty()) fail("tls: invalid server key share");
+        return s;
+    }
+    if (group != 0x0017 && group != 0x0018) fail("tls: server chose an unsupported curve");
+    EVP_PKEY* key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", group == 0x0017 ? "P-256" : "P-384");
+    if (!key) fail("tls: ECDHE key generation failed");
+    unsigned char buf[133];
+    std::size_t n = 0;
+    bool ok = EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY, buf, sizeof buf, &n) == 1;
+    if (ok) pub.assign(reinterpret_cast<char*>(buf), n);
+    EVP_PKEY* pk = ok ? EVP_PKEY_new() : nullptr;
+    ok = pk && EVP_PKEY_copy_parameters(pk, key) == 1 &&
+         EVP_PKEY_set1_encoded_public_key(pk, reinterpret_cast<const unsigned char*>(peer.data()), peer.size()) == 1;
+    EVP_PKEY_CTX* ctx = ok ? EVP_PKEY_CTX_new(key, nullptr) : nullptr;
+    Bytes out;
+    n = 0;
+    ok = ctx && EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, pk) == 1 &&
+         EVP_PKEY_derive(ctx, nullptr, &n) == 1;
+    if (ok) {
+        out.resize(n);
+        ok = EVP_PKEY_derive(ctx, reinterpret_cast<unsigned char*>(out.data()), &n) == 1;
+        out.resize(n);
+    }
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pk);
+    EVP_PKEY_free(key);
+    if (!ok) fail("tls: invalid server key share");
+    return out;
+}
 
 void u8put(Bytes& b, unsigned v) { b.push_back(static_cast<char>(v)); }
 void u16put(Bytes& b, unsigned v) { put_be16(b, static_cast<std::uint16_t>(v)); }
@@ -138,6 +222,7 @@ public:
     explicit Reader(std::string_view d) : d_(d) {}
     bool empty() const { return off_ >= d_.size(); }
     std::size_t left() const { return d_.size() - off_; }
+    std::size_t pos() const { return off_; }
     unsigned u8() {
         need(1);
         return static_cast<unsigned char>(d_[off_++]);
@@ -281,6 +366,7 @@ public:
     void handshake(Deadline dl) {
         send_client_hello(dl);
         read_server_hello(dl);
+        if (v12_) return handshake12(dl);
         read_encrypted_handshake(dl);
     }
 
@@ -586,8 +672,10 @@ private:
                 fail("tls: jls authentication failed");
             jls_ok_ = true;
         }
-        if (r.bytes(r.u8()) != session_id_) fail("tls: invalid ServerHello session id echo");
+        const Bytes echoed(r.bytes(r.u8()));
         const unsigned suite = r.u16();
+        if (opt_.tls12 && inner_hello_.empty() && !opt_.jls && !is_tls13_hello(msg)) return server_hello12(msg, suite);
+        if (echoed != session_id_) fail("tls: invalid ServerHello session id echo");
         if (r.u8() != 0) fail("tls: unsupported compression method");
         Bytes server_pub;
         unsigned version = 0;
@@ -715,6 +803,182 @@ private:
         set_write_keys(c_ap_);
     }
 
+    // ------------------------------------------------------------ TLS 1.2
+    // Whether a ServerHello negotiates TLS 1.3 (supported_versions).
+    static bool is_tls13_hello(const Bytes& msg) {
+        Reader r(std::string_view(msg).substr(4));
+        r.u16();
+        r.bytes(32);
+        r.bytes(r.u8());
+        r.u16();
+        r.u8();
+        if (r.empty()) return false;
+        Reader e(r.bytes(r.u16()));
+        while (!e.empty()) {
+            const unsigned t = e.u16();
+            Reader v(e.bytes(e.u16()));
+            if (t == 0x002b) return v.left() == 2 && v.u16() == 0x0304;
+        }
+        return false;
+    }
+
+    void server_hello12(const Bytes& msg, unsigned suite_id) {
+        Reader r(std::string_view(msg).substr(4));
+        r.u16();
+        r.bytes(32);
+        r.bytes(r.u8());
+        r.u16();
+        if (r.u8() != 0) fail("tls: unsupported compression method");
+        if (!r.empty()) {
+            Reader e(r.bytes(r.u16()));
+            while (!e.empty()) {
+                const unsigned t = e.u16();
+                Reader v(e.bytes(e.u16()));
+                if (t == 0x0017) {
+                    ems_ = true;
+                } else if (t == 0x0023) {
+                    ticket_ = true;
+                } else if (t == 0x0010) {
+                    const unsigned n = v.u16();
+                    if (n != v.left() || !alpn_.empty()) fail("tls: malformed ALPN");
+                    alpn_ = Bytes(v.bytes(v.u8()));
+                    if (!v.empty() || std::find(opt_.alpn.begin(), opt_.alpn.end(), alpn_) == opt_.alpn.end())
+                        fail("tls: invalid ALPN selection");
+                }
+            }
+        }
+        if (!r.empty() || !hs_buf_.empty()) fail("tls: trailing ServerHello data");
+        for (const auto& su : kSuites12)
+            if (su.id == suite_id) suite12_ = &su;
+        if (!suite12_) fail("tls: server chose an unsupported cipher suite");
+        transcript_ += msg;
+        v12_ = true;
+    }
+
+    Bytes seal12(std::uint8_t type, std::string_view data) {
+        Bytes expl;
+        if (w12_.gcm) put_be64(expl, w12_.seq);  // Go: the sequence number
+        const Bytes ct = w12_.key->seal(w12_.nonce(expl), data, w12_.aad(type, data.size()));
+        ++w12_.seq;
+        Bytes rec;
+        u8put(rec, type);
+        u16put(rec, 0x0303);
+        u16put(rec, static_cast<unsigned>(expl.size() + ct.size()));
+        return rec + expl + ct;
+    }
+
+    bool open12(std::uint8_t type, std::string_view body, Bytes& plain) {
+        std::string_view expl;
+        if (r12_.gcm) {
+            if (body.size() < 8) return false;
+            expl = body.substr(0, 8);
+            body.remove_prefix(8);
+        }
+        if (body.size() < 16) return false;
+        if (!r12_.key->open(r12_.nonce(expl), body, plain, r12_.aad(type, body.size() - 16))) return false;
+        ++r12_.seq;
+        return true;
+    }
+
+    void handshake12(Deadline dl) {
+        const char* md = suite12_->md;
+        std::vector<Bytes> chain;
+        unsigned curve = 0;
+        Bytes server_pub;
+        const Bytes client_random = transcript_.substr(6, 32);
+        for (;;) {
+            const Bytes m = next_handshake_message(dl);
+            const unsigned type = static_cast<unsigned char>(m[0]);
+            Reader b(std::string_view(m).substr(4));
+            if (type == 11) {
+                Reader list(b.bytes(b.u24()));
+                while (!list.empty()) {
+                    const auto cert = list.bytes(list.u24());
+                    if (cert.empty() || chain.size() >= 64) fail("tls: invalid certificate list");
+                    chain.emplace_back(cert);
+                }
+                for (const auto& c : chain) peer_chain_.emplace_back(c.begin(), c.end());
+                check_chain(chain);
+            } else if (type == 12) {
+                const std::size_t start = b.pos();
+                if (b.u8() != 3) fail("tls: unsupported ServerKeyExchange curve type");
+                curve = b.u16();
+                server_pub = Bytes(b.bytes(b.u8()));
+                const Bytes params(std::string_view(m).substr(4 + start, b.pos() - start));
+                const unsigned scheme = b.u16();
+                const std::string_view sig = b.bytes(b.u16());
+                if (chain.empty()) fail("tls: ServerKeyExchange before Certificate");
+                tls_verify_signature(chain.front(), scheme, client_random + server_random_ + params, sig, true);
+            } else if (type == 13) {
+                fail("tls: client certificates are not supported");
+            } else if (type == 14) {
+                transcript_ += m;
+                break;
+            } else if (type != 22) {
+                fail("tls: unexpected handshake message " + std::to_string(type));
+            }
+            transcript_ += m;
+        }
+        if (curve == 0) fail("tls: missing ServerKeyExchange");
+        Bytes my_pub;
+        const Bytes pms = ecdhe12(curve, server_pub, my_pub);
+        const Bytes cke = handshake_message(16, vec8(my_pub));
+        transcript_ += cke;
+        const Bytes master = ems_ ? prf12(md, pms, "extended master secret", hash_of(md, transcript_), 48)
+                                  : prf12(md, pms, "master secret", client_random + server_random_, 48);
+        const std::size_t kl = suite12_->key_len, il = suite12_->iv_len;
+        const Bytes kb = prf12(md, master, "key expansion", server_random_ + client_random, 2 * kl + 2 * il);
+        w12_.key = crypto::make_aead(suite12_->aead, kb.substr(0, kl));
+        r12_.key = crypto::make_aead(suite12_->aead, kb.substr(kl, kl));
+        w12_.iv = kb.substr(2 * kl, il);
+        r12_.iv = kb.substr(2 * kl + il, il);
+        w12_.gcm = r12_.gcm = suite12_->gcm;
+        const Bytes fin = handshake_message(20, prf12(md, master, "client finished", hash_of(md, transcript_), 12));
+        transcript_ += fin;
+        Bytes cke_rec;
+        u8put(cke_rec, kHandshake);
+        u16put(cke_rec, 0x0303);
+        cke_rec += vec16(cke);
+        client_finished_record_ = seal12(kHandshake, fin);
+        inner_->write_all(cke_rec + Bytes("\x14\x03\x03\x00\x01\x01", 6) + client_finished_record_, dl);
+
+        // (NewSessionTicket), ChangeCipherSpec, then the encrypted Finished.
+        bool ccs = false;
+        for (;;) {
+            std::uint8_t type = 0;
+            Bytes body;
+            if (!read_record(dl, type, body, false)) fail("tls: connection closed during handshake");
+            if (type == kAlert) fail("tls: handshake alert " + std::to_string(body.size() >= 2 ? static_cast<unsigned char>(body[1]) : 0));
+            if (!ccs && type == kCcs) {
+                if (!hs_buf_.empty()) fail("tls: partial handshake message before ChangeCipherSpec");
+                ccs = true;
+                continue;
+            }
+            if (type != kHandshake) fail("tls: unexpected record type " + std::to_string(type));
+            if (!ccs) {
+                hs_buf_ += body;
+                while (hs_buf_.size() >= 4) {
+                    const std::size_t len = (std::size_t(static_cast<unsigned char>(hs_buf_[1])) << 16) |
+                                            (std::size_t(static_cast<unsigned char>(hs_buf_[2])) << 8) |
+                                            static_cast<unsigned char>(hs_buf_[3]);
+                    if (hs_buf_.size() < 4 + len) break;
+                    if (hs_buf_[0] != 4 || !ticket_) fail("tls: unexpected handshake message before ChangeCipherSpec");
+                    transcript_ += hs_buf_.substr(0, 4 + len);
+                    hs_buf_.erase(0, 4 + len);
+                }
+                continue;
+            }
+            Bytes plain;
+            if (!open12(kHandshake, body, plain)) fail("tls: record authentication failed");
+            const Bytes expect =
+                handshake_message(20, prf12(md, master, "server finished", hash_of(md, transcript_), 12));
+            if (plain.size() != expect.size() || CRYPTO_memcmp(plain.data(), expect.data(), expect.size()) != 0)
+                fail("tls: bad server Finished");
+            break;
+        }
+        v12_done_ = true;
+    }
+
     void check_chain(const std::vector<Bytes>& chain) {
         if (chain.empty()) fail("tls: empty certificate chain");
         if (opt_.verify_chain) return opt_.verify_chain(chain);
@@ -740,6 +1004,7 @@ private:
     }
 
     void handle_post_handshake(const Bytes& body, Deadline dl) {
+        if (v12_) return;  // TLS 1.2: HelloRequest (renegotiation) is ignored
         hs_buf_ += body;
         while (hs_buf_.size() >= 4) {
             const std::size_t len = (std::size_t(static_cast<unsigned char>(hs_buf_[1])) << 16) |
@@ -782,6 +1047,7 @@ private:
     }
 
     Bytes seal_record(std::uint8_t type, std::string_view data) {
+        if (v12_) return seal12(type, data);
         Bytes inner(data);
         inner.push_back(static_cast<char>(type));
         Bytes hdr;
@@ -816,10 +1082,16 @@ private:
         body = raw_.substr(5, len);
         raw_.erase(0, 5 + len);
         if (type == kCcs) {
-            if (!s_ap_.empty() || body != "\x01") fail("tls: invalid ChangeCipherSpec");
+            if ((!s_ap_.empty() || v12_done_) || body != "\x01") fail("tls: invalid ChangeCipherSpec");
             return true;
         }
         if (!encrypted) return true;
+        if (v12_) {
+            Bytes plain;
+            if (!open12(type, body, plain)) fail("tls: record authentication failed");
+            body = std::move(plain);
+            return true;
+        }
         if (type != kAppData) fail("tls: unexpected plaintext record");
         Bytes plain;
         if (opt_.first_record_mask && !first_record_seen_) {
@@ -867,6 +1139,9 @@ private:
     std::uint64_t rseq_ = 0, wseq_ = 0;
     bool have_hs_keys_ = false;
     std::string alpn_;
+    bool v12_ = false, v12_done_ = false, ems_ = false, ticket_ = false;
+    const Suite12* suite12_ = nullptr;
+    Aead12 w12_, r12_;
     Bytes plain_;
     std::size_t plain_pos_ = 0;
     bool eof_ = false;

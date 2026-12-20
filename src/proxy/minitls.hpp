@@ -4,7 +4,7 @@
 // and ShadowTLS v3 (HMAC-tagged session ID and records). Ordinary TLS
 // goes through OpenSSL (net/tls.hpp). Both support Vision's direct mode.
 //
-// Supported: TLS 1.3 only; X25519 key exchange; AES-128-GCM, AES-256-GCM
+// Supported: TLS 1.3 (TLS 1.2 on request, see MiniTlsOptions::tls12); X25519 key exchange; AES-128-GCM, AES-256-GCM
 // and ChaCha20-Poly1305; certificate chain and CertificateVerify checks
 // through OpenSSL; KeyUpdate. Not supported: HelloRetryRequest, PSK, 0-RTT,
 // client certificates.
@@ -53,6 +53,11 @@ struct MiniTlsOptions {
     // body of its first encrypted record. When unmasking fails the record
     // is opened as it is and first_record_unmasked() stays false.
     std::function<std::string(const std::string& server_random)> first_record_mask;
+    // Also complete a TLS 1.2 handshake when the server picks it (ECDHE
+    // with AES-GCM or ChaCha20-Poly1305). Like Go's crypto/tls, the AES-GCM
+    // explicit nonce is the record sequence number, starting at zero, which
+    // TLSMirror's explicit-nonce carriers depend on (OpenSSL's is random).
+    bool tls12 = false;
 };
 
 // JLS fake random over `auth_data` (the hello message with its random

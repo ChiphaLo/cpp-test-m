@@ -74,7 +74,9 @@ GostRelay 支持 TCP 与可选 UDP、用户名/密码认证、forward 模式和 
 X365 仅支持 TCP，使用 XHTTP `stream-one`，与 VMess/VLESS 一样支持 `reuse-settings`；服务端须理解 X365 请求和响应头。
 TrustTunnel 默认走 TLS 上的 HTTP/2 CONNECT，`quic: true` 时走 HTTP/3 CONNECT（ALPN 须含 `h3`），`udp: true` 时 UDP 经魔术地址 `_udp2` 的隧道分帧传输。两种 HTTP 版本的 TCP 和 UDP CONNECT 都共享各自的出站连接池：优先复用活跃流最少的连接，默认最多 8 条连接、达到 5 条活跃流时可扩容；支持 `max-connections`、`min-streams`、`max-streams` 和 `health-check`（7 秒间隔的认证 `_check`）。不活跃的连接 30 秒后回收，达到对端流上限时等待。不使用 ICMP 隧道。
 节点必须提供 `uuid`。自定义字符串 ID 按上游规则映射为 UUIDv5。
-VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。VMess 的 `tlsmirror-opts` 尚未实现。
+VMess、VLESS（`tls: true` 时）与 Trojan 可以用 `shadow-tls-opts`、`restls-opts` 或 `jls-opts` 代替普通 TLS，与 mihomo 的 `vmess.StreamTLSConn` 一样作用于 tcp、ws、http、h2、grpc、httpupgrade 和 xhttp（HTTP/3 除外），沿用节点的 `servername`/`sni`、ALPN 与证书选项；与 REALITY 互斥，VLESS Vision 不能叠加在这三种之上（与 mihomo 相同，拨号时报错）。
+
+VMess 还可以用 `tlsmirror-opts`（mihomo 的 `transport/tlsmirror`）：先和服务端 `dest` 指向的真实网站完成一次普通 TLS 握手（载体），再把 VMess 数据加密成额外的 TLS 应用数据记录插在载体连接里；服务端把这些记录取出，其余记录照常转发给真实网站。支持 `primary-key`、`explicit-nonce-ciphersuites`（TLS 1.2 显式随机数套件）、`defer-instance-derived-write-time`、`transport-layer-padding`、`sequence-watermarking-enabled`、`connection-enrolment`（经本节点自身向控制主机登记连接）和 `embedded-traffic-generator`（在载体上按步骤发 HTTP/1.1 或 HTTP/2 请求，`connection-ready` 的步骤完成后才开始传数据）。设置了 `explicit-nonce-ciphersuites` 时，载体改用自带的 TLS 客户端：mihomo 要求 TLS 1.2 AES-GCM 的显式随机数像 Go 一样从 0 开始计数，OpenSSL 的起始值是随机的；同理，真实网站若是 OpenSSL 一类的 TLS 1.2 服务端，mihomo 自己也无法在这种载体上建立隐藏通道。
 
 | 协议 | 配置 | 开启 `udp: true` 后 |
 | --- | --- | --- |
@@ -308,6 +310,7 @@ ctest --test-dir build --output-on-failure -L interop
 - `tests/interop/test_mihomo_restls.cpp` 对 mihomo 带 `res-tls` 的 Shadowsocks、Snell、AnyTLS 监听器测试 Restls：TLS 1.3 与 TLS 1.2（GCM 计数器）两种握手、双方都要求回复的自定义脚本、证书指纹、错误密码与错误指纹，以及与 mihomo 一致的配置错误。
 - `tests/interop/test_mihomo_tls_modes.cpp` 对 mihomo 带 `shadow-tls`、`res-tls`、`jls-config` 的 Trojan、VMess、VLESS 监听器测试三种 TLS 替换（tcp、ws、grpc），以及互斥检查与 Vision 的限制。
 - `tests/interop/test_mihomo_mkcp.cpp` 对 mihomo 带 `mkcp-config` 的 VMess 监听器测试 mKCP：默认参数、seed 与六种伪装头、调参与拥塞控制、mKCP 上的 TLS，以及配置错误。
+- `tests/interop/test_mihomo_tlsmirror.cpp` 对 mihomo 带 `tlsmirror-config` 的 VMess 监听器测试 TLSMirror：默认、填充、序列水印、延迟首写、连接登记、HTTP/1.1 与 HTTP/2 流量生成器、TLS 1.2 显式随机数（及叠加填充与水印），以及配置错误。载体网站在 TLS 1.3 用例里是测试进程内的 OpenSSL 服务；TLS 1.2 与 HTTP/2 用例需要 `scripts/build_tlsserver.sh` 编译的 Go HTTPS 服务，通过 `MIAOSPEED_TEST_TLSSERVER` 指定。
 - `tests/interop/test_wireguard.cpp` 对 `scripts/build_wgserver.sh` 编译的服务端（wireguard-go 或 amneziawg-go 加 gVisor 用户态协议栈）测试 WireGuard 的 TCP、UDP、IPv6、PSK、reserved、小 MTU、隧道内 DNS 和多对端，以及 AmneziaWG v1、v1.5、v2、v3（含头部保护、随机尾部和内容填充），通过 `MIAOSPEED_TEST_WGSERVER` 指定。
 - `tests/interop/test_miu.cpp` 需要 `scripts/build_miuserver.sh` 编译的 Miu 服务端（mihomo 没有 Miu 监听器，服务端直接使用 mihomo `transport/miu` 包的代码），通过 `MIAOSPEED_TEST_MIUSERVER` 指定，覆盖 TCP、UoT、服务端推送的填充方案、服务端先发数据、目标不可达、END / RESET 后复用同一 TLS 通道、空闲通道断开后重连和错误 PSK。
 - `tests/interop/test_mihomo_singmux.cpp` 用 mihomo 的 Shadowsocks、VLESS、VMess 和 Trojan 监听器检查 sing-mux 的三种协议各自开关填充时的 TCP 与 UDP 回显，另覆盖 `only-tcp`、服务端要求填充时拒绝未填充会话、服务端未开启 Brutal 时的报错和并发拨号；`test_mihomo_quic.cpp` 另有 Hysteria2 上的 h2mux 加填充用例。

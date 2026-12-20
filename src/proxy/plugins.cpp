@@ -8,6 +8,7 @@
 #include "proxy/encoding.hpp"
 #include "proxy/minitls.hpp"
 #include "proxy/tls.hpp"
+#include "proxy/tlsmirror.hpp"
 
 namespace ms::proxy {
 
@@ -624,6 +625,7 @@ StreamPtr tls_security_handshake(StreamPtr s, const TlsConfig& tls, Deadline dl)
         o.fingerprint = tls.fingerprint;
         return restls_client(std::move(s), o, dl);
     }
+    if (sec.mode == "tlsmirror") return tlsmirror::dial(std::move(s), *sec.tlsmirror, tls, sec.enrol, dl);
     JlsOptions o = sec.jls;
     o.host = tls.sni;
     o.alpn = tls.alpn;

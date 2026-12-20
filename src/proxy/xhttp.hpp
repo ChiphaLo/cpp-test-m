@@ -157,5 +157,16 @@ private:
     struct State;
     std::unique_ptr<State> state_;
 };
+// Plain requests, one at a time, on a connection that is already open
+// (HTTP/1.1 keep-alive, or HTTP/2 with prior knowledge). Used by
+// TLSMirror's traffic generator and its enrolment request.
+class RoundTripper {
+public:
+    virtual ~RoundTripper() = default;
+    // Sends `r` and reads the whole response; returns the status. The
+    // body is stored in `body` when it is not null.
+    virtual int round_trip(const Request& r, std::string* body, Deadline dl) = 0;
+};
+std::unique_ptr<RoundTripper> make_round_tripper(StreamPtr conn, Version v, Deadline dl);
 
 }  // namespace ms::proxy::xhttp

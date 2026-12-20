@@ -67,6 +67,7 @@
 | mihomo `transport` | `src/proxy/transport.cpp`、`tls.cpp`、`mux.cpp` | WebSocket、HTTP、HTTP/2、gRPC、TLS 与复用 |
 | mihomo `transport/xhttp` | `src/proxy/xhttp.{hpp,cpp}`、`xhttp_h3.{hpp,cpp}` | 三种模式与 auto、HTTP/1.1 / HTTP/2 / HTTP/3、padding 与 obfs、session / seq / 上行数据 placement、download-settings、reuse-settings 与 HTTP/2 / QUIC 保活 |
 | mihomo `transport/mkcp` | `src/proxy/mkcp.{hpp,cpp}`、`transport.cpp` | VMess 的 mKCP 传输：段格式、简单认证 / AES-GCM、五种伪装头、发送 / 接收窗口、ACK 与快速重传、RTT/RTO、拥塞控制、关闭状态机 |
+| mihomo `transport/tlsmirror` | `src/proxy/tlsmirror.{hpp,cpp}`、`plugins.cpp`、`minitls.cpp`（TLS 1.2）、`xhttp.cpp`（RoundTripper） | VMess 的 `tlsmirror-opts`：载体握手镜像、隐藏记录的 AES-GCM 加解密、TLS 1.2 显式随机数、填充、序列水印、延迟首写、连接登记、内嵌流量生成器 |
 | mihomo `transport/mekya` | `src/proxy/mekya.{hpp,cpp}`、`mkcp.cpp`、`xhttp.cpp` | VMess 的 Mekya：带会话 ID 的 HTTP/1.1 或 HTTP/2 数据包轮询；mKCP 负责排序与重传 |
 | mihomo `transport/kcptun`、metacubex/kcp-go、metacubex/smux、golang/snappy | `src/proxy/kcptun.cpp`、`twofish_tables.inc`、`mux.cpp` | KCP 流模式 ARQ 与四种模式预设、kcp-go 的 FEC 包头与 Reed-Solomon 编解码、14 种整包加密（CFB 固定 IV + CRC32、AES-GCM、Salsa20、XOR 表）、snappy 分帧、smux v1/v2 与保活；不做多会话复用 |
 | mihomo `transport/vmess/tls.go`（`StreamTLSConn` 的 ShadowTLS / Restls / JLS 分支） | `src/proxy/plugins.cpp`（`parse_tls_security`、`tls_security_handshake`）、`tls.{hpp,cpp}` | Trojan、VMess、VLESS、AnyTLS 的 `shadow-tls-opts` / `restls-opts` / `jls-opts`：随 `TlsConfig` 进入所有走 TLS 的传输，拨号时取当时的 SNI 与 ALPN；安全模式互斥检查与 mihomo 文字一致 |

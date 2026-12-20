@@ -11,6 +11,7 @@
 #include "proxy/crypto.hpp"
 #include "proxy/mekya.hpp"
 #include "proxy/plugins.hpp"
+#include "proxy/tlsmirror.hpp"
 #include "proxy/protocols.hpp"
 #include "proxy/xhttp.hpp"
 #include "proxy/transport.hpp"
@@ -283,12 +284,24 @@ public:
         const bool mkcp = !vless && (network_ == "mkcp" || network_ == "kcp");  // VMess only
         const bool mekya = !vless && network_ == "mekya";
         if (!mkcp && !mekya && !known_network(network_)) fail("unsupported network: " + network_);
-        if (!o.sub("tlsmirror-opts").str("primary-key").empty()) fail("unsupported TLS mode: TLSMirror");
         tls_ = parse_tls(o, o.str("server"));
         std::string mode;
         if (auto e = parse_tls_security(o, tls_, true, &mode); !e.empty()) fail(e);
+        if (!vless) {
+            bool mirror = false;
+            auto cfg = std::make_shared<tlsmirror::Config>(tlsmirror::parse(o, mirror));
+            if (mirror) {
+                if (!mode.empty()) fail("security modes are mutually exclusive: " + mode + ", TLSMirror");
+                mode = "TLSMirror";
+                auto sec = std::make_shared<TlsSecurity>();
+                sec->mode = "tlsmirror";
+                sec->tlsmirror = std::move(cfg);
+                sec->enrol = [this](const std::string& h, std::uint16_t p, Deadline d) { return dial(h, p, d); };
+                tls_.security = std::move(sec);
+            }
+        }
         if (!mode.empty() && mode != "REALITY" && !tls_.enabled) fail(mode + " requires TLS");
-        if (mkcp && tls_.security) fail(mode + " only supports TCP transports");
+        if (mkcp && tls_.security && mode != "TLSMirror") fail(mode + " only supports TCP transports");
         if (network_ == "xhttp")
             xhttp_ = std::make_unique<xhttp::Client>(
                 xhttp::parse_plan(o, o.str("server"), static_cast<std::uint16_t>(o.integer("port")), tls_));

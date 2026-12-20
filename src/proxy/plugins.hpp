@@ -2,6 +2,8 @@
 // protocols that share them (simple-obfs, ShadowTLS, Restls, JLS, kcptun).
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,13 +49,20 @@ JlsOptions parse_jls(const Opts& po);
 std::string jls_check(const JlsOptions& o);
 StreamPtr jls_client(StreamPtr s, const JlsOptions& o, Deadline dl);
 
-// vmess.TLSConfig's ShadowTLS / Restls / JLS: one of them replaces the TLS
-// handshake of Trojan, VMess, VLESS and AnyTLS.
+namespace tlsmirror {
+struct Config;
+}
+
+// vmess.TLSConfig's ShadowTLS / Restls / JLS / TLSMirror: one of them
+// replaces the TLS handshake of Trojan, VMess, VLESS and AnyTLS.
 struct TlsSecurity {
-    std::string mode;  // shadow-tls, restls, jls
+    std::string mode;  // shadow-tls, restls, jls, tlsmirror
     ShadowTlsOptions shadow_tls;
     RestlsOptions restls;
     JlsOptions jls;
+    std::shared_ptr<const tlsmirror::Config> tlsmirror;
+    // TLSMirror connection enrolment dials through the outbound itself.
+    std::function<StreamPtr(const std::string& host, std::uint16_t port, Deadline dl)> enrol;
 };
 // Reads shadow-tls-opts, restls-opts and jls-opts into tls.security (left
 // empty when none is set). `with_reality` adds reality-opts to mihomo's

@@ -109,7 +109,11 @@ TEST(MihomoTlsModes, Errors) {
     EXPECT_EQ(err, "jls: password is required");
     EXPECT_TRUE(bad(kTrojanOut + ", restls-opts: {password: p}}"));
     EXPECT_EQ(err, "invalid version hint: should be either tls12 or tls13");
-    EXPECT_TRUE(bad(kVmessOut + ", tlsmirror-opts: {primary-key: k}}"));
+    // A malformed TLSMirror key, like mihomo, only fails at dial time
+    // (test_mihomo_tlsmirror.cpp).
+    EXPECT_FALSE(bad(kVmessOut + ", tlsmirror-opts: {primary-key: k}}")) << err;
+    EXPECT_TRUE(bad(kVmessOut + ", jls-opts: {username: b, password: c}, tlsmirror-opts: {primary-key: k}}"));
+    EXPECT_EQ(err, "security modes are mutually exclusive: JLS, TLSMirror");
 }
 
 TEST(MihomoTlsModes, VisionNeedsPlainTls) {

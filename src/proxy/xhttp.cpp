@@ -1863,4 +1863,56 @@ PostClient::Response PostClient::post(const std::string& authority, const std::s
     return {status, std::make_unique<PostResponse>(std::move(response))};
 }
 
+namespace {
+
+class H1RoundTripper final : public RoundTripper {
+public:
+    explicit H1RoundTripper(StreamPtr conn) : pool_(std::make_shared<H1Pool>(Endpoint{})) {
+        auto c = std::make_unique<H1Conn>();
+        c->s = std::move(conn);
+        pool_->give_back(std::move(c));
+    }
+    int round_trip(const Request& r, std::string* body, Deadline dl) override {
+        H1Exchange ex(pool_, pool_->take(dl), r, dl);
+        const int st = ex.status(dl);
+        char buf[16384];
+        for (;;) {
+            const auto n = ex.read(buf, sizeof buf, dl);
+            if (!n) break;
+            if (body) body->append(buf, n);
+        }
+        return st;
+    }
+
+private:
+    std::shared_ptr<H1Pool> pool_;
+};
+
+class H2RoundTripper final : public RoundTripper {
+public:
+    H2RoundTripper(StreamPtr conn, Deadline dl) : conn_(std::make_shared<H2Conn>(std::move(conn), dl)) {}
+    int round_trip(const Request& r, std::string* body, Deadline dl) override {
+        H2Exchange ex(conn_, conn_->submit(r, dl));
+        const int st = ex.status(dl);
+        char buf[16384];
+        for (;;) {
+            const auto n = ex.read(buf, sizeof buf, dl);
+            if (!n) break;
+            if (body) body->append(buf, n);
+        }
+        return st;
+    }
+
+private:
+    std::shared_ptr<H2Conn> conn_;
+};
+
+}  // namespace
+
+std::unique_ptr<RoundTripper> make_round_tripper(StreamPtr conn, Version v, Deadline dl) {
+    if (v == Version::H2) return std::make_unique<H2RoundTripper>(std::move(conn), dl);
+    if (v == Version::H1) return std::make_unique<H1RoundTripper>(std::move(conn));
+    fail("xhttp: HTTP/3 needs its own connection");
+}
+
 }  // namespace ms::proxy::xhttp
