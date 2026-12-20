@@ -20,6 +20,7 @@
 #include <regex>
 
 #include "proxy/crypto.hpp"
+#include "proxy/quic_shared.hpp"
 #include "proxy/encoding.hpp"
 #include "proxy/hysteria2.hpp"
 #include "proxy/protocols.hpp"
@@ -249,9 +250,26 @@ public:
             if (o.has(key) && !o.node()[key].IsScalar()) fail(std::string("hysteria: invalid ") + key);
         }
         if (!o.has("alpn")) quic_.alpn = {"hysteria"};
-        // As quic-go's client: the frame limit fits one packet, so the
-        // server fragments large UDP replies instead of dropping them.
-        quic_.max_datagram_frame = 1200;
+        // mihomo's quic.Config for Hysteria: the receive windows (the stream
+        // default applies whenever recv-window is unset, as upstream checks
+        // that key for both), 10 s keep-alives, PMTUD unless disabled and
+        // quic-go's default DATAGRAM limit.
+        {
+            constexpr std::uint64_t kStreamWindow = 15728640, kConnWindow = 67108864;
+            const std::uint64_t stream_window = quic_uint_option(o, "recv-window-conn");
+            const std::uint64_t conn_window = quic_uint_option(o, "recv-window");
+            if (stream_window) quic_.initial_rx_stream_window = quic_.max_rx_stream_window = stream_window;
+            if (conn_window) {
+                quic_.initial_rx_conn_window = quic_.max_rx_conn_window = conn_window;
+            } else {
+                quic_.initial_rx_stream_window = kStreamWindow / 10;
+                quic_.max_rx_stream_window = kStreamWindow;
+                quic_.initial_rx_conn_window = kConnWindow / 10;
+                quic_.max_rx_conn_window = kConnWindow;
+            }
+            quic_.keep_alive_ms = 10000;
+            quic_.path_mtu_discovery = !o.boolean("disable-mtu-discovery");
+        }
         auth_ = o.str("auth-str");
         if (!o.str("auth").empty()) {
             auth_ = base64_decode_any(o.str("auth"));
@@ -307,8 +325,12 @@ public:
     bool supports_udp() const override { return true; }
 
     StreamPtr dial(const std::string& host, std::uint16_t port, Deadline dl) override {
-        auto session = connect(dl);
-        auto stream = session->open_bidi(dl);
+        // As mihomo's Hysteria client: TCP requests share one authenticated
+        // connection, opened again only after it has failed.
+        auto conn = shared_.get(dl, [&] {
+            return std::make_shared<SharedQuic>(connect(dl), std::chrono::milliseconds(quic_.keep_alive_ms));
+        });
+        auto stream = conn->open(dl);
         stream->write_all(request(false, host, port), dl);
         if (!fast_open_) {
             const auto r = read_response(*stream, dl);
@@ -328,8 +350,8 @@ public:
     }
 
 private:
-    // One QUIC connection per dial or association, so callers share no
-    // deadlines.
+    // A new authenticated connection: shared by TCP dials, and one per UDP
+    // association.
     QuicPtr connect(Deadline dl) const {
         auto session = quic_connect(opts_, quic_, dl);
         std::string hello(1, static_cast<char>(kProtocolVersion));
@@ -360,6 +382,7 @@ private:
     std::string auth_;
     std::uint64_t up_ = 0, down_ = 0;
     bool fast_open_ = false;
+    mutable SharedQuicSlot shared_;
 };
 
 }  // namespace

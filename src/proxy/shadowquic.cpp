@@ -733,9 +733,9 @@ public:
             if (r.ec != std::errc{} || r.ptr != end) fail("shadowquic: invalid max-open-streams");
         }
         if (max_open > 4096) fail("shadowquic: max-open-streams exceeds 4096");
-        // ShadowQuic uses server-initiated uni streams for UDP-over-stream;
-        // it has no use for unsolicited server-initiated bidi streams.
+        // As mihomo: MaxIncomingStreams and MaxIncomingUniStreams both.
         quic_.incoming_uni_streams = max_open > 0 ? max_open : max_open == 0 ? 1024 : 0;
+        quic_.incoming_bidi_streams = quic_.incoming_uni_streams;
         quic_.path_mtu_discovery = !o.boolean("disable-mtu-discovery");
         const auto keep_alive = o.integer("keep-alive-interval");
         if (keep_alive > 0) quic_.keep_alive_ms = static_cast<std::uint64_t>(keep_alive);

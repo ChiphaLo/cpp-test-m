@@ -55,7 +55,11 @@ public:
                 const auto result = ngtcp2_pkt_write_version_negotiation(
                     reply, sizeof reply, static_cast<std::uint8_t>(ms::proxy::crypto::random_u64()),
                     ids.scid, ids.scidlen, ids.dcid, ids.dcidlen, &supported, 1);
-                if (result > 0 && ::sendto(fd_, reply, result, 0, from, size) == result) ++sent_;
+                if (result <= 0) continue;
+                // Count before sending: the client can act on the reply
+                // before this thread runs again.
+                ++sent_;
+                if (::sendto(fd_, reply, result, 0, from, size) != result) --sent_;
             }
         });
     }

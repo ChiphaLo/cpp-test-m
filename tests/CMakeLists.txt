@@ -32,3 +32,7 @@ if(INTEROP_SOURCES)
         MIAOSPEED_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     gtest_discover_tests(miaospeed_interop_tests DISCOVERY_TIMEOUT 60 PROPERTIES LABELS interop TIMEOUT 60)
 endif()
+
+# Benchmark driver (not a test): sends one signed request and prints timings.
+add_executable(miaospeed_bench_client ${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_client.cpp)
+target_link_libraries(miaospeed_bench_client PRIVATE miaospeed_lib)

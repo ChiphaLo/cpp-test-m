@@ -50,19 +50,82 @@ bool tls_ech_available() {
 #endif
 }
 
-SSL_CTX* client_tls_context(bool embedded_only) {
+const char* tls13_sigalgs() {
+    return "rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:"
+           "ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512";
+}
+
+namespace {
+
+// Upstream's Go TLS stacks, as captured from its release build (Go 1.25,
+// metacubex/tls v0.1.8): hybrid ML-KEM first with X25519MLKEM768 and X25519
+// key shares, Go's signature and cipher-suite preference, OCSP and SCT
+// requests, and neither session tickets nor encrypt-then-MAC.
+constexpr const char* kProxyGroups =
+    "*X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:*X25519:secp256r1:secp384r1:secp521r1";
+// Go 1.25 crypto/tls (miaospeed's own requests) has no SecP*MLKEM hybrids.
+constexpr const char* kProbeGroups = "*X25519MLKEM768:*X25519:secp256r1:secp384r1:secp521r1";
+constexpr const char* kSigalgs12 =
+    "rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:"
+    "rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512";
+constexpr const char* kCiphers12 =
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:"
+    "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA";
+constexpr const char* kCiphers13 = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+
+void apply_go_profile(SSL_CTX* c, TlsContextKind kind) {
+    const bool tls13 = kind == TlsContextKind::Quic;
+    SSL_CTX_set_min_proto_version(c, tls13 ? TLS1_3_VERSION : TLS1_2_VERSION);
+    SSL_CTX_set_options(c, SSL_OP_NO_TICKET | SSL_OP_NO_ENCRYPT_THEN_MAC | SSL_OP_NO_TX_CERTIFICATE_COMPRESSION |
+                               SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
+    SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
+    const char* groups = kind == TlsContextKind::Probe ? kProbeGroups : kProxyGroups;
+    if (SSL_CTX_set1_groups_list(c, groups) != 1 ||
+        SSL_CTX_set1_sigalgs_list(c, tls13 ? tls13_sigalgs() : kSigalgs12) != 1 ||
+        SSL_CTX_set_cipher_list(c, kCiphers12) != 1 || SSL_CTX_set_ciphersuites(c, kCiphers13) != 1)
+        throw NetError(NetError::Kind::Protocol, "tls: cannot configure the client profile: " + ssl_error_string());
+    // Go always asks for a stapled OCSP response and SCTs, and checks neither.
+    SSL_CTX_set_tlsext_status_type(c, TLSEXT_STATUSTYPE_ocsp);
+    SSL_CTX_enable_ct(c, SSL_CT_VALIDATION_PERMISSIVE);
+    ERR_clear_error();
+}
+
+}  // namespace
+
+SSL_CTX* client_tls_context(bool embedded_only, TlsContextKind kind) {
+    static std::once_flag once[2][3];
+    static SSL_CTX* ctx[2][3] = {};
+    const int idx = embedded_only ? 1 : 0;
+    const int k = static_cast<int>(kind);
+    std::call_once(once[idx][k], [&] {
+        SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+        apply_go_profile(c, kind);
+        // Roots are attached per connection, and only to connections that
+        // verify, as Go loads its root pool on first verification.
+        (void)embedded_only;
+        ctx[idx][k] = c;
+    });
+    return ctx[idx][k];
+}
+
+X509_STORE* shared_root_store(bool embedded_only) {
     static std::once_flag once[2];
-    static SSL_CTX* ctx[2] = {nullptr, nullptr};
+    static X509_STORE* store[2] = {nullptr, nullptr};
     const int idx = embedded_only ? 1 : 0;
     std::call_once(once[idx], [&] {
-        SSL_CTX* c = SSL_CTX_new(TLS_client_method());
-        SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
-        X509_STORE* store = SSL_CTX_get_cert_store(c);
-        load_embedded_roots(store);
-        if (!embedded_only) SSL_CTX_set_default_verify_paths(c);
-        ctx[idx] = c;
+        X509_STORE* st = X509_STORE_new();
+        load_embedded_roots(st);
+        if (!embedded_only) X509_STORE_set_default_paths(st);
+        ERR_clear_error();
+        store[idx] = st;
     });
-    return ctx[idx];
+    return store[idx];
+}
+
+void use_root_store(SSL* ssl, bool embedded_only) {
+    if (SSL_set1_verify_cert_store(ssl, shared_root_store(embedded_only)) != 1)
+        throw NetError(NetError::Kind::Protocol, "tls: cannot attach the trust roots");
 }
 
 void check_tls_pin(SSL* ssl, const std::string& pin) {
@@ -91,7 +154,10 @@ class TlsStream final : public TlsConn {
 public:
     TlsStream(StreamPtr inner, const TlsOptions& opt) : inner_(std::move(inner)) {
         auto ssl = std::unique_ptr<SSL, decltype(&SSL_free)>(
-            SSL_new(client_tls_context(opt.embedded_roots_only)), SSL_free);
+            SSL_new(client_tls_context(opt.embedded_roots_only, opt.profile == TlsProfile::Probe
+                                                                   ? TlsContextKind::Probe
+                                                                   : TlsContextKind::Proxy)),
+            SSL_free);
         auto rbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
         auto wbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
         if (!ssl || !rbio || !wbio) throw NetError(NetError::Kind::Protocol, "tls: cannot allocate client");
@@ -105,12 +171,20 @@ public:
             throw NetError(NetError::Kind::Protocol, "ECH: client certificates are unsupported");
         if (ech_ && (opt.sni.empty() || opt.sni.find('\0') != std::string::npos || opt.tls12_max))
             throw NetError(NetError::Kind::Protocol, "ECH: a server name and TLS 1.3 are required");
-        if (opt.tls13_only) SSL_set_min_proto_version(ssl_, TLS1_3_VERSION);
+        if (opt.tls13_only) {
+            // Go drops PKCS#1 v1.5 signatures and TLS 1.2 suites with MinVersion 1.3.
+            SSL_set_min_proto_version(ssl_, TLS1_3_VERSION);
+            SSL_set1_sigalgs_list(ssl_, tls13_sigalgs());
+        }
         if (opt.tls12_max) SSL_set_max_proto_version(ssl_, TLS1_2_VERSION);
         record_mode_ = opt.record_at_a_time;
         pin_ = opt.pin_sha256;
         if (!opt.cert_pem.empty() && !opt.key_pem.empty()) load_client_cert(opt.cert_pem, opt.key_pem);
-        if (!opt.sni.empty()) {
+        // Like Go (hostnameInSNI), never put an IP literal in server_name.
+        in6_addr sni_ip{};
+        const bool sni_literal = inet_pton(AF_INET, opt.sni.c_str(), &sni_ip) == 1 ||
+                                 inet_pton(AF_INET6, opt.sni.c_str(), &sni_ip) == 1;
+        if (!opt.sni.empty() && !sni_literal) {
             if (SSL_set_tlsext_host_name(ssl_, opt.sni.c_str()) != 1 && ech_)
                 throw NetError(NetError::Kind::Protocol, "ECH: cannot configure the inner server name");
         }
@@ -126,6 +200,7 @@ public:
         }
         if (opt.verify || !opt.verify_name.empty()) {
             SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
+            use_root_store(ssl_, opt.embedded_roots_only);
             const auto& name = opt.verify_name.empty() ? opt.sni : opt.verify_name;
             if (!name.empty()) {
                 X509_VERIFY_PARAM* p = SSL_get0_param(ssl_);

@@ -38,9 +38,9 @@ struct QuicOptions {
     EchConfig ech;
     bool disable_sni = false;
     std::shared_ptr<const QuicPorts> hopping;
-    // Advertised max_datagram_frame_size. Hysteria v1 servers (quic-go
-    // 0.34) fragment UDP replies only past this, not past the packet size.
-    std::uint64_t max_datagram_frame = 65535;
+    // Advertised max_datagram_frame_size; quic-go's default is
+    // wire.MaxDatagramSize (16383) whenever datagrams are enabled.
+    std::uint64_t max_datagram_frame = 16383;
     std::function<std::string(std::string_view)> encode_packet, decode_packet;
     std::function<std::unique_ptr<QuicPacketCodec>()> make_packet_codec;
     // ShadowQUIC: authenticate with JLS through the built-in TLS client
@@ -58,18 +58,23 @@ struct QuicOptions {
     // Server-initiated unidirectional streams are read as they arrive
     // through accept_uni_stream() instead of whole through recv_uni().
     bool incremental_uni = false;
-    // Optional per-protocol receive flow control; zero keeps the base
-    // initial window or disables autotuning, respectively.
-    std::uint64_t initial_rx_stream_window = 0, max_rx_stream_window = 0;
-    std::uint64_t initial_rx_conn_window = 0, max_rx_conn_window = 0;
-    std::uint64_t incoming_uni_streams = 32;
-    bool path_mtu_discovery = false;
+    // Receive flow control as quic-go's Config: the initial windows are
+    // advertised and auto-tuned up to the maximums. Defaults are quic-go's.
+    std::uint64_t initial_rx_stream_window = 2 << 20, max_rx_stream_window = 6 << 20;
+    std::uint64_t initial_rx_conn_window = 3 << 20, max_rx_conn_window = 15 << 20;
+    std::uint64_t incoming_bidi_streams = 100, incoming_uni_streams = 100;
+    std::uint64_t idle_timeout_ms = 30000;
+    // quic-go: packets start at InitialPacketSize and DPLPMTUD raises them
+    // to 1452 bytes (MaxPacketBufferSize) unless DisablePathMTUDiscovery.
+    bool path_mtu_discovery = true;
+    std::size_t initial_packet_size = 1280;
     // Masque: called with the SSL* before the handshake (client
     // certificate, verification mode) and after it (pinned server key;
     // throw to fail the connection).
     std::function<void(void* ssl)> before_handshake, after_handshake;
-    // Length of the connection IDs this client chooses.
-    std::size_t cid_length = 12;
+    // Length of the connection IDs this client chooses. Zero, like quic-go's
+    // client: an empty source ID and a random 8 to 20-byte initial DCID.
+    std::size_t cid_length = 0;
 };
 
 unsigned quic_uint_option(const Opts& o, const char* key);

@@ -3,10 +3,12 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/socket.h>
 
 #include <boost/asio.hpp>
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 
 namespace ms::net {
@@ -258,6 +260,23 @@ public:
     }
 
     void send_to(const void* buf, std::size_t n, const Endpoint& to, Deadline dl) override {
+        // Fast path for a peer sent to before: no address parsing and, while
+        // the socket buffer has room, no event loop round trip.
+        if (to.port == last_to_port_ && to.host == last_to_host_) {
+            const auto r = ::sendto(sock_.native_handle(), buf, n, MSG_DONTWAIT, last_to_.data(),
+                                    static_cast<socklen_t>(last_to_.size()));
+            if (r == static_cast<ssize_t>(n)) return;
+            if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                const error_code e(errno, asio::error::get_system_category());
+                throw NetError(kind_of(e), "udp write: " + e.message());
+            }
+            error_code sec = asio::error::would_block, ec;
+            sock_.async_send_to(asio::buffer(buf, n), last_to_, [&](const error_code& e, std::size_t) { sec = e; });
+            if (!run_until(ioc_, dl, [&] { sock_.cancel(ec); }) && sec)
+                throw NetError(NetError::Kind::Timeout, "udp write: i/o timeout");
+            if (sec) throw NetError(kind_of(sec), "udp write: " + sec.message());
+            return;
+        }
         error_code ec;
         auto addr = asio::ip::make_address(to.host, ec);
         if (ec) {
@@ -266,6 +285,11 @@ public:
             addr = asio::ip::make_address(ips.front(), ec);
         }
         if (addr.is_v4() && v6_) addr = asio::ip::make_address_v6(asio::ip::v4_mapped, addr.to_v4());
+        if (!ec) {
+            last_to_ = udp::endpoint(addr, to.port);
+            last_to_host_ = to.host;
+            last_to_port_ = to.port;
+        }
         error_code sec = asio::error::would_block;
         sock_.async_send_to(asio::buffer(buf, n), udp::endpoint(addr, to.port),
                             [&](const error_code& e, std::size_t) { sec = e; });
@@ -301,6 +325,43 @@ public:
         return got;
     }
 
+    void grow_buffers(std::size_t bytes) override {
+        const int fd = sock_.native_handle();
+        const int want = static_cast<int>(std::min<std::size_t>(bytes, INT32_MAX));
+        for (const auto [opt, force] : {std::pair{SO_RCVBUF, SO_RCVBUFFORCE}, std::pair{SO_SNDBUF, SO_SNDBUFFORCE}}) {
+            int have = 0;
+            socklen_t len = sizeof have;
+            if (::getsockopt(fd, SOL_SOCKET, opt, &have, &len) == 0 && have >= want) continue;
+            ::setsockopt(fd, SOL_SOCKET, opt, &want, sizeof want);
+            len = sizeof have;
+            // Linux reports the doubled value it books; past rmem_max only
+            // the FORCE variant (with CAP_NET_ADMIN) gets the full size.
+            if (::getsockopt(fd, SOL_SOCKET, opt, &have, &len) == 0 && have < want)
+                ::setsockopt(fd, SOL_SOCKET, force, &want, sizeof want);
+        }
+    }
+
+    bool try_recv_from(void* buf, std::size_t n, std::size_t& got, Endpoint& from) override {
+        if (interrupted_.load()) return false;
+        udp::endpoint sender;
+        socklen_t len = static_cast<socklen_t>(sender.capacity());
+        const auto r = ::recvfrom(sock_.native_handle(), buf, n, MSG_DONTWAIT, sender.data(), &len);
+        if (r < 0) return false;  // nothing queued, or an error the next blocking read reports
+        sender.resize(len);
+        got = static_cast<std::size_t>(r);
+        if (sender == last_from_) {
+            from = last_from_ep_;
+            return true;
+        }
+        auto a = sender.address();
+        if (a.is_v6() && a.to_v6().is_v4_mapped()) a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+        from.host = a.to_string();
+        from.port = sender.port();
+        last_from_ = sender;
+        last_from_ep_ = from;
+        return true;
+    }
+
     void close() override {
         error_code ec;
         sock_.close(ec);
@@ -323,6 +384,10 @@ public:
 private:
     asio::io_context ioc_{1};
     udp::socket sock_;
+    udp::endpoint last_to_, last_from_;
+    std::string last_to_host_;
+    std::uint16_t last_to_port_ = 0;
+    Endpoint last_from_ep_;
     bool v6_ = false;
     std::atomic<bool> interrupted_{false};
     bool reading_ = false;

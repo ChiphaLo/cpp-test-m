@@ -491,7 +491,7 @@ StreamPtr open_http_stream(const Dialer& dial, const Url& u, Network network, co
     if (u.scheme == "https") {
         TlsOptions o;
         o.sni = sni.empty() ? u.host : sni;
-        o.alpn = "http/1.1";
+        o.profile = TlsProfile::Probe;  // Go's http.Transport with a custom dialer: no ALPN
         s = tls_client(std::move(s), o, dl);
     }
     return s;

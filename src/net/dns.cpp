@@ -154,6 +154,7 @@ std::vector<std::string> query_server(const std::string& domain, const std::stri
             if (tr == Transport::Tls) {
                 TlsOptions o;
                 o.sni = sni.empty() ? host : sni;
+                o.profile = TlsProfile::Probe;
                 s = tls_client(std::move(s), o, dl);
             }
             resp = exchange_stream(*s, q, dl);

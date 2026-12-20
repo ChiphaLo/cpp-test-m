@@ -113,6 +113,8 @@ reality-opts:
 
 ## ECH（Encrypted Client Hello）
 
+TLS 客户端按上游实际发出的握手配置 OpenSSL：代理节点的 TLS 和 QUIC 与 mihomo 所用的 metacubex/tls 一致（密钥交换依次为 X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、X25519、P-256、P-384、P-521，前两种 X25519MLKEM768 与 X25519 预先发送密钥；签名算法、TLS 1.2 / 1.3 密码套件及其顺序与 Go 相同；请求 OCSP 与 SCT；不用会话票据和 encrypt-then-MAC）。miaospeed 自身的测速、DNS 与延迟请求按 Go 标准库的握手（没有两种 SecP*MLKEM 混合方案，不带 ALPN），SNI 为 IP 时不发送 server_name。证书校验所需的根证书在第一次校验时才加载。OpenSSL 无法改动的部分仍与 Go 不同：扩展的排列顺序、TLS 1.3 套件排在 1.2 之前、ec_point_formats 多列出两种压缩格式、带 psk_key_exchange_modes、不带 signature_algorithms_cert。
+
 基于 TCP 的 TLS 节点（Trojan、VMess、VLESS、AnyTLS、TrustTunnel、GostRelay、X365、HTTP/SOCKS over TLS 等）支持 mihomo 的 `ech-opts`：
 
 ```yaml
@@ -172,7 +174,8 @@ congestion-controller: cubic
 - **端口跳跃** 启用后，`ports` 优先于 `port`，后者可省略。支持单端口、闭区间以及用逗号或斜线分隔的组合，最多 28 段。所有端口须转发至同一个 QUIC 服务。每次拨号随机选择起始端口，后续跳跃保留同一个本地套接字与 QUIC 会话，仍接收上一端口的在途数据。`hop-interval` 可以是固定秒数或随机范围，默认 30 秒，最短 5 秒。测速结果中的代理地址使用端口集合的最小值，便于识别节点。
 - TUIC v4 将模板中的 `uuid` 和 `password` 两行改为 `token: "<令牌>"`。v4、v5 均支持 `udp-relay-mode: native`（QUIC DATAGRAM）和 `quic`（每包一个单向流）。v5 原生 UDP 支持分片，v4 原生 UDP 超过协商的单包容量会报错。拥塞控制可选 `cubic`、`new_reno` 或 `bbr`。
 - **UDP over stream** 在 TUIC v4、v5 均可用。`udp-over-stream: true` 优先于 `udp-relay-mode`，同一 UDP 关联的多个目标共用一条可靠双向流。服务端需要支持 sing UoT。`udp-over-stream-version` 省略或设为 `0`、`1` 时使用 v1，设为 `2` 时发送 v2 首包请求。该模式不受原生 DATAGRAM 分片上限约束，丢包重传可能延迟后续数据包。
-- 每次 TCP 拨号或 UDP 关联单独建立一个 QUIC 会话，支持在同一 UDP 关联内切换目标。当前不跨拨号复用连接，不发送 0-RTT 数据。测速时应计入完整握手的开销。
+- 和 mihomo 一样，Hysteria、Hysteria2 和 TUIC 的 TCP 拨号（以及 TUIC 的 UDP over stream）共用同一节点的一条已认证 QUIC 连接，每次拨号开一个新流；连接出错后下一次拨号才重新握手。每个 UDP 关联仍单独建立一个 QUIC 会话，支持在同一关联内切换目标。不发送 0-RTT 数据。
+- QUIC 参数按上游所用的 quic-go 设置：首包和握手期间按 1280 字节发包，握手后路径 MTU 探测（未设 `disable-mtu-discovery` 时）最多到 1452 字节；空闲超时 30 秒；流量窗口、DATAGRAM 帧上限、对端可开流数、保活间隔按 mihomo 对各协议的设置（Hysteria2 8 MiB / 20 MiB 固定窗口、10 秒保活；TUIC、Hysteria 为 1.5 / 6.4 MiB 起、自动增长到 15 / 64 MiB，或按 `recv-window-conn` / `recv-window` 固定）；传输参数按 quic-go 的顺序编码（含一个 GREASE 参数，不发 version_information），UDP 套接字收发缓冲尽量调到 8 MB。
 
 ## WireGuard
 

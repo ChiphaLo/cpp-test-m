@@ -28,8 +28,9 @@
 #include "proxy/quic_jls.hpp"
 
 // From ngtcp2's crypto/shared.h (not installed as a public header; the
-// symbols are in libngtcp2_crypto). Only the JLS handshake uses them, to
-// drive packet protection without an OpenSSL TLS object. The ngtcp2
+// symbols are in libngtcp2_crypto). The JLS handshake uses them to drive
+// packet protection without an OpenSSL TLS object, and the OpenSSL client
+// to send quic-go's transport parameter encoding. The ngtcp2
 // version is pinned in cmake/Dependencies.cmake.
 extern "C" {
 ngtcp2_crypto_aead* ngtcp2_crypto_aead_init(ngtcp2_crypto_aead* aead, void* aead_native_handle);
@@ -42,6 +43,7 @@ int ngtcp2_crypto_derive_packet_protection_key(uint8_t* key, uint8_t* iv, uint8_
                                                const uint8_t* secret, size_t secretlen);
 int ngtcp2_crypto_hkdf_expand_label(uint8_t* dest, size_t destlen, const ngtcp2_crypto_md* md,
                                     const uint8_t* secret, size_t secretlen, const uint8_t* label, size_t labellen);
+int ngtcp2_crypto_set_local_transport_params(void* tls, const uint8_t* buf, size_t len);
 }
 
 namespace ms::proxy {
@@ -93,13 +95,16 @@ constexpr std::uint64_t kMaxEncryptionChaCha = 1ULL << 62, kMaxDecryptionFailure
 using Byte = std::uint8_t;
 using Id = std::int64_t;
 using namespace std::chrono;
-// Leave room for IPv6, UDP and the optional Salamander salt at the minimum
-// IPv6 MTU. Do not require larger PMTUs for the packet protocols.
+// quic-go's packet sizes: the RFC 9000 minimum for any path, and its
+// MaxPacketBufferSize (also the advertised max_udp_payload_size), the
+// ceiling of DPLPMTUD. Probes run from the largest down, as quic-go's
+// search settles on the largest size the path carries.
 constexpr std::size_t kPacket = 1200;
 constexpr std::size_t kProbedPacketLimit = 1452;
+constexpr std::uint16_t kPmtudProbes[] = {1452, 1440, 1420, 1400, 1380, 1350, 1320, 1300};
 constexpr std::size_t kMaxBuffered = 4 * 1024 * 1024;
-constexpr std::size_t kMaxUni = 65536 + 512;
 constexpr std::size_t kMaxPackets = 128;
+constexpr int kReadBurst = 64;
 
 struct VersionRestart { std::uint32_t version; };
 
@@ -193,6 +198,7 @@ public:
         } else {
             configure_tls(o);
         }
+        udp_.conn->grow_buffers(8 << 20);  // quic-go's Desired{Receive,Send}BufferSize
         sockaddr_storage local{}, remote{};
         const auto llen = address(local, udp_.conn->local_endpoint());
         const auto rlen = address(remote, udp_.server);
@@ -209,34 +215,57 @@ public:
             // Information against the original offer (RFC 9368).
             settings.original_version = original_version;
         }
-        settings.no_pmtud = !options_.path_mtu_discovery;
-        settings.max_tx_udp_payload_size = options_.path_mtu_discovery ? kProbedPacketLimit : kPacket;
-        settings.max_stream_window = options_.max_rx_stream_window;
-        settings.max_window = options_.max_rx_conn_window;
+        // Start like quic-go: every packet, the first Initial included, is
+        // InitialPacketSize until the handshake ends; then PMTUD (if on)
+        // probes up to kProbedPacketLimit (ms_quic_set_packet_sizes).
+        base_packet_ = std::clamp<std::size_t>(options_.initial_packet_size, kPacket, kProbedPacketLimit);
+        settings.no_pmtud = 1;
+        settings.no_tx_udp_payload_size_shaping = 1;
+        settings.max_tx_udp_payload_size = base_packet_;
+        settings.pmtud_probes = kPmtudProbes;
+        settings.pmtud_probeslen = std::size(kPmtudProbes);
+        settings.max_stream_window = std::max(options_.max_rx_stream_window, options_.initial_rx_stream_window);
+        settings.max_window = std::max(options_.max_rx_conn_window, options_.initial_rx_conn_window);
         if (options_.congestion == "bbr") settings.cc_algo = NGTCP2_CC_ALGO_BBR;
         else if (options_.congestion == "reno") settings.cc_algo = NGTCP2_CC_ALGO_RENO;
         else if (options_.congestion != "cubic") fail("quic: unsupported congestion controller");
+        // quic-go's client transport parameters: one receive window for all
+        // stream kinds, MaxAckDelay plus timer granularity, and its packet
+        // buffer size as max_udp_payload_size.
         ngtcp2_transport_params p;
         ngtcp2_transport_params_default(&p);
+        p.initial_max_streams_bidi = options_.incoming_bidi_streams;
         p.initial_max_streams_uni = options_.incoming_uni_streams;
-        p.initial_max_stream_data_uni = options_.incremental_uni && options_.initial_rx_stream_window
-            ? options_.initial_rx_stream_window : kMaxUni;
-        p.initial_max_stream_data_bidi_local = options_.initial_rx_stream_window
-            ? options_.initial_rx_stream_window : kMaxBuffered;
-        p.initial_max_data = options_.initial_rx_conn_window ? options_.initial_rx_conn_window : 2 * kMaxBuffered;
+        p.initial_max_stream_data_bidi_local = options_.initial_rx_stream_window;
+        p.initial_max_stream_data_bidi_remote = options_.initial_rx_stream_window;
+        p.initial_max_stream_data_uni = options_.initial_rx_stream_window;
+        p.initial_max_data = options_.initial_rx_conn_window;
         p.max_datagram_frame_size = options_.max_datagram_frame;
-        p.max_idle_timeout = 60 * NGTCP2_SECONDS;
+        p.max_idle_timeout = options_.idle_timeout_ms * NGTCP2_MILLISECONDS;
+        p.max_ack_delay = 26 * NGTCP2_MILLISECONDS;
+        p.max_udp_payload_size = kProbedPacketLimit;
         p.active_connection_id_limit = 4;
         ngtcp2_cid dcid{}, scid{};
-        const auto cid = std::clamp<std::size_t>(options_.cid_length, 8, NGTCP2_MAX_CIDLEN);
-        dcid.datalen = scid.datalen = cid;
-        if (RAND_bytes(dcid.data, static_cast<int>(cid)) != 1 || RAND_bytes(scid.data, static_cast<int>(cid)) != 1)
+        if (options_.cid_length) {
+            const auto cid = std::clamp<std::size_t>(options_.cid_length, 8, NGTCP2_MAX_CIDLEN);
+            dcid.datalen = scid.datalen = cid;
+        } else {
+            // quic-go: GenerateConnectionIDForInitial (8 to 20 bytes), and a
+            // zero-length connection ID for a client that owns its socket.
+            Byte n = 0;
+            if (RAND_bytes(&n, 1) != 1) fail("quic: random CID failed");
+            dcid.datalen = 8 + n % (NGTCP2_MAX_CIDLEN - 8 + 1);
+        }
+        if (RAND_bytes(dcid.data, static_cast<int>(dcid.datalen)) != 1 ||
+            (scid.datalen && RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1))
             fail("quic: random CID failed");
         const auto cb = callbacks(options_.jls);
         check(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_.path, version, &cb, &settings, &p, nullptr, this));
+        ms_quic_plain_initial_crypto(conn_);
         if (tls_) ngtcp2_conn_set_tls_native_handle(conn_, tls_);
         if (options_.keep_alive_ms) ngtcp2_conn_set_keep_alive_timeout(conn_, options_.keep_alive_ms * NGTCP2_MILLISECONDS);
         while (!ngtcp2_conn_get_handshake_completed2(conn_)) pump(dl);
+        ms_quic_set_packet_sizes(conn_, base_packet_, kProbedPacketLimit, options_.path_mtu_discovery);
         if (!versions_.empty() &&
             std::find(versions_.begin(), versions_.end(), ngtcp2_conn_get_negotiated_version2(conn_)) == versions_.end())
             fail("quic: negotiated version is not in the configured allowlist");
@@ -442,7 +471,7 @@ public:
         const auto* params = ngtcp2_conn_get_remote_transport_params2(conn_);
         if (!params || params->max_datagram_frame_size <= 3) return 0;
         // Short header (up to 25 bytes), tag, DATAGRAM type and length.
-        const auto path_mtu = options_.path_mtu_discovery ? ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn_) : kPacket;
+        const auto path_mtu = ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn_);
         return std::min<std::size_t>(path_mtu - 44, params->max_datagram_frame_size - 3);
     }
     void activate_hysteria2(std::uint64_t brutal_bytes_per_second) override {
@@ -480,7 +509,7 @@ public:
 private:
     friend class Stream;
     void configure_tls(const Opts& o) {
-        ssl_ = SSL_new(net::client_tls_context(false));
+        ssl_ = SSL_new(net::client_tls_context(false, net::TlsContextKind::Quic));
         if (!ssl_ || ngtcp2_crypto_ossl_ctx_new(&tls_, ssl_) ||
             ngtcp2_crypto_ossl_configure_client_session(ssl_) != 0)
             fail("quic: cannot configure TLS 1.3");
@@ -510,6 +539,7 @@ private:
             const bool verify_ip = inet_pton(AF_INET, verify_name.c_str(), addr) == 1 ||
                                    inet_pton(AF_INET6, verify_name.c_str(), addr) == 1;
             SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
+            net::use_root_store(ssl_, false);
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
             if ((verify_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, verify_name.c_str())
@@ -532,6 +562,7 @@ private:
     static ngtcp2_callbacks callbacks(bool jls);
     // The JLS handshake (QuicJlsClient) in place of ngtcp2_crypto_ossl.
     static int jls_client_initial(ngtcp2_conn* conn, void* user);
+    static int go_client_initial(ngtcp2_conn* conn, void* user);
     static int jls_recv_crypto(ngtcp2_conn* conn, ngtcp2_encryption_level level, std::uint64_t,
                                const Byte* data, std::size_t len, void* user);
     int jls_progress();
@@ -633,22 +664,33 @@ private:
                 if (!e.timeout() || until == dl) throw;
             }
         }
-        // Datagrams sent before the hop can still arrive on the old mapping.
-        if (n && from.host == udp_.server.host &&
-            (from.port == udp_.server.port || (previous_port_ && from.port == previous_port_))) {
-            std::string_view pkt(in_.data(), n);
-            std::string decoded;
-            if (codec_) {
-                decoded = codec_->decode(pkt, from);
-                pkt = decoded;
-            } else if (options_.decode_packet) {
-                decoded = options_.decode_packet(pkt);
-                pkt = decoded;
+        if (n) {
+            deliver(n, from);
+            // Take the rest of a burst before writing, as quic-go's run loop
+            // does: one ACK covers the batch instead of one per two packets.
+            for (int i = 0; i < kReadBurst && !closed_; ++i) {
+                if (!udp_.conn->try_recv_from(in_.data(), in_.size(), n, from)) break;
+                deliver(n, from);
             }
-            if (!pkt.empty())
-                check(ngtcp2_conn_read_pkt(conn_, &path_.path, nullptr, bytes(pkt), pkt.size(), timestamp()));
         }
         if (timestamp() >= ngtcp2_conn_get_expiry2(conn_)) check(ngtcp2_conn_handle_expiry(conn_, timestamp()));
+    }
+    void deliver(std::size_t n, const net::Endpoint& from) {
+        // Datagrams sent before the hop can still arrive on the old mapping.
+        if (from.host != udp_.server.host ||
+            (from.port != udp_.server.port && (!previous_port_ || from.port != previous_port_)))
+            return;
+        std::string_view pkt(in_.data(), n);
+        std::string decoded;
+        if (codec_) {
+            decoded = codec_->decode(pkt, from);
+            pkt = decoded;
+        } else if (options_.decode_packet) {
+            decoded = options_.decode_packet(pkt);
+            pkt = decoded;
+        }
+        if (!pkt.empty())
+            check(ngtcp2_conn_read_pkt(conn_, &path_.path, nullptr, bytes(pkt), pkt.size(), timestamp()));
     }
     Id open_stream(bool uni, Deadline dl) {
         for (;;) {
@@ -726,6 +768,7 @@ private:
     std::map<Id, Tx> tx_;
     std::size_t buffered_ = 0;
     ms_brutal_state brutal_{};
+    std::size_t base_packet_ = kPacket;
     Deadline next_hop_ = Deadline::max();
     std::uint16_t previous_port_ = 0;
     std::deque<std::string> uni_, datagrams_;
@@ -737,6 +780,65 @@ private:
     bool jls_hs_installed_ = false, jls_tp_set_ = false, jls_done_ = false;
 };
 
+namespace {
+
+void append_varint(std::string& b, std::uint64_t v) {
+    if (v < 64) {
+        b.push_back(static_cast<char>(v));
+    } else if (v < 16384) {
+        b.push_back(static_cast<char>(0x40 | (v >> 8)));
+        b.push_back(static_cast<char>(v));
+    } else if (v < (1ULL << 30)) {
+        for (int i = 3; i >= 0; --i) b.push_back(static_cast<char>((i == 3 ? 0x80 : 0) | ((v >> (8 * i)) & 0xff)));
+    } else {
+        for (int i = 7; i >= 0; --i) b.push_back(static_cast<char>((i == 7 ? 0xc0 : 0) | ((v >> (8 * i)) & 0xff)));
+    }
+}
+
+std::size_t varint_len(std::uint64_t v) { return v < 64 ? 1 : v < 16384 ? 2 : v < (1ULL << 30) ? 4 : 8; }
+
+void append_varint_param(std::string& b, std::uint64_t id, std::uint64_t v) {
+    append_varint(b, id);
+    append_varint(b, varint_len(v));
+    append_varint(b, v);
+}
+
+// quic-go's client TransportParameters.Marshal: a GREASE parameter first,
+// then its fixed order, leaving out values equal to the RFC defaults where
+// quic-go does. The values are ngtcp2's own local parameters.
+std::string quic_go_transport_params(const ngtcp2_transport_params& p) {
+    std::string b;
+    Byte random[18];
+    if (RAND_bytes(random, sizeof random) != 1) fail("quic: random GREASE parameter failed");
+    append_varint(b, 27 + 31 * std::uint64_t(random[0]));
+    const auto length = random[1] % 16;
+    append_varint(b, length);
+    b.append(reinterpret_cast<const char*>(random + 2), length);
+    append_varint_param(b, 0x05, p.initial_max_stream_data_bidi_local);
+    append_varint_param(b, 0x06, p.initial_max_stream_data_bidi_remote);
+    append_varint_param(b, 0x07, p.initial_max_stream_data_uni);
+    append_varint_param(b, 0x04, p.initial_max_data);
+    append_varint_param(b, 0x08, p.initial_max_streams_bidi);
+    append_varint_param(b, 0x09, p.initial_max_streams_uni);
+    append_varint_param(b, 0x01, p.max_idle_timeout / NGTCP2_MILLISECONDS);
+    if (p.max_udp_payload_size) append_varint_param(b, 0x03, p.max_udp_payload_size);
+    if (p.max_ack_delay != NGTCP2_DEFAULT_MAX_ACK_DELAY) append_varint_param(b, 0x0b, p.max_ack_delay / NGTCP2_MILLISECONDS);
+    if (p.ack_delay_exponent != NGTCP2_DEFAULT_ACK_DELAY_EXPONENT) append_varint_param(b, 0x0a, p.ack_delay_exponent);
+    if (p.disable_active_migration) {
+        append_varint(b, 0x0c);
+        append_varint(b, 0);
+    }
+    if (p.active_connection_id_limit != NGTCP2_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT)
+        append_varint_param(b, 0x0e, p.active_connection_id_limit);
+    append_varint(b, 0x0f);
+    append_varint(b, p.initial_scid.datalen);
+    b.append(reinterpret_cast<const char*>(p.initial_scid.data), p.initial_scid.datalen);
+    if (p.max_datagram_frame_size) append_varint_param(b, 0x20, p.max_datagram_frame_size);
+    return b;
+}
+
+}  // namespace
+
 int Session::jls_client_initial(ngtcp2_conn* conn, void* user) {
     auto& s = *static_cast<Session*>(user);
     try {
@@ -745,10 +847,7 @@ int Session::jls_client_initial(ngtcp2_conn* conn, void* user) {
                                                          ngtcp2_conn_get_client_chosen_version2(conn),
                                                          ngtcp2_conn_get_dcid2(conn)) != 0)
             return NGTCP2_ERR_CALLBACK_FAILURE;
-        std::string tp(512, '\0');
-        const auto n = ngtcp2_conn_encode_local_transport_params2(conn, reinterpret_cast<Byte*>(tp.data()), tp.size());
-        if (n < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
-        tp.resize(static_cast<std::size_t>(n));
+        const auto tp = quic_go_transport_params(*ngtcp2_conn_get_local_transport_params2(conn));
         const std::string hello = s.jls_->client_hello(tp);
         return ngtcp2_conn_submit_crypto_data(conn, NGTCP2_ENCRYPTION_LEVEL_INITIAL, bytes(hello), hello.size());
     } catch (const std::exception& e) {
@@ -921,7 +1020,8 @@ QuicSession::WriteProgress Session::write_some_uni(net::Stream& stream, std::str
 
 QuicSession::WriteProgress Session::write_some(Id id, std::string_view data, bool fin, Deadline dl) {
     ready(dl);
-    const auto len = std::min<std::size_t>(data.size(), kPacket);
+    // One packet's worth: ngtcp2 keeps the whole chunk until it is acked.
+    const auto len = std::min<std::size_t>(data.size(), ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn_));
     if (buffered_ + len > kMaxBuffered) return {0, false};
     // ngtcp2 retains accepted bytes until acknowledged. Allocate the
     // ownership record before asking it to borrow the buffer.
@@ -950,9 +1050,30 @@ QuicSession::WriteProgress Session::write_some(Id id, std::string_view data, boo
             n > 0 && fin && len == data.size() && consumed == static_cast<ngtcp2_ssize>(len)};
 }
 
+int Session::go_client_initial(ngtcp2_conn* conn, void* user) {
+    (void)user;
+    // quic-go sends no version_information, also with a version allowlist:
+    // it only follows Version Negotiation packets.
+    try {
+        const auto* dcid = ngtcp2_conn_get_dcid2(conn);
+        if (ngtcp2_crypto_derive_and_install_initial_key(conn, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                         nullptr, nullptr, nullptr,
+                                                         ngtcp2_conn_get_client_chosen_version2(conn), dcid) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        const auto params = quic_go_transport_params(*ngtcp2_conn_get_local_transport_params2(conn));
+        if (ngtcp2_crypto_set_local_transport_params(ngtcp2_conn_get_tls_native_handle2(conn), bytes(params),
+                                                     params.size()) != 0 ||
+            ngtcp2_crypto_read_write_crypto_data(conn, NGTCP2_ENCRYPTION_LEVEL_INITIAL, nullptr, 0) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        return 0;
+    } catch (...) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+}
+
 ngtcp2_callbacks Session::callbacks(bool jls) {
     ngtcp2_callbacks c{};
-    c.client_initial = jls ? &Session::jls_client_initial : ngtcp2_crypto_client_initial_cb;
+    c.client_initial = jls ? &Session::jls_client_initial : &Session::go_client_initial;
     c.recv_crypto_data = jls ? &Session::jls_recv_crypto : ngtcp2_crypto_recv_crypto_data_cb;
     c.encrypt = ngtcp2_crypto_encrypt_cb;
     c.decrypt = ngtcp2_crypto_decrypt_cb;
@@ -994,7 +1115,9 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
                     return 0;
                 }
             }
-            if (r.pos) {
+            // Compact only once the consumed prefix outweighs the rest, so a
+            // large backlog is not moved again for every packet.
+            if (r.pos && r.pos >= r.data.size() - r.pos) {
                 r.data.erase(0, r.pos);
                 r.pos = 0;
             }
@@ -1005,7 +1128,7 @@ ngtcp2_callbacks Session::callbacks(bool jls) {
             }
             const auto limit = std::max({std::uint64_t(kMaxBuffered), s.options_.initial_rx_stream_window,
                                          s.options_.max_rx_stream_window});
-            if (r.data.size() + len > (uni && !incremental ? kMaxUni : limit))
+            if (r.data.size() - r.pos + len > limit)
                 return NGTCP2_ERR_CALLBACK_FAILURE;
             if (len) r.data.append(reinterpret_cast<const char*>(data), len);
             if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {

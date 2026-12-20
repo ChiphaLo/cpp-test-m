@@ -9,6 +9,9 @@
 
 namespace ms::net {
 
+// Which upstream Go TLS stack this connection imitates (see tls_internal.hpp).
+enum class TlsProfile { Proxy, Probe };
+
 struct TlsOptions {
     std::string sni;            // ServerName; also the name that is verified
     bool verify = true;         // InsecureSkipVerify = !verify
@@ -24,6 +27,7 @@ struct TlsOptions {
     bool record_at_a_time = false;
     std::string verify_name;  // optional certificate name independent of SNI
     std::string ech_config_list;  // wire ECHConfigList; nonempty requires accepted ECH
+    TlsProfile profile = TlsProfile::Proxy;
 };
 
 // Whether this build's OpenSSL can negotiate native encrypted ClientHello.
