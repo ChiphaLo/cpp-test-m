@@ -288,6 +288,21 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 - WebSocket 101 响应带有 `Server: Boost.Beast` 头（gorilla 不带），客户端不检查此头。
 - Unix socket 连接因无法解析来源 IP 会被 IP 过滤拒绝，这与 Go 版的行为一致（保留了这一怪异行为）。
 
+## 内存检查
+
+用 AddressSanitizer（含 LeakSanitizer）编译后跑全部测试，任何泄漏都会让对应测试失败：
+
+```bash
+cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -O1 -g" \
+  -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer -O1 -g" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
+cmake --build build-asan
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan --output-on-failure
+```
+
+长时间运行的上涨用 `scripts/soak_server.sh` 检查：它让同一个服务端进程反复处理签名测速会话，每轮记录常驻内存、线程数和文件句柄。
+
 ## 兼容性验证
 
 运行真实代理互通测试还需要 Git 和 Go。测试在本机启动项目指定版本的 mihomo 作为服务端。

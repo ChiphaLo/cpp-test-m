@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -255,11 +256,22 @@ private:
 // kcp-go's fixed CFB initial vector.
 const unsigned char kInitialVector[16] = {167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107};
 
-// Blowfish and CAST5 live in OpenSSL's legacy provider.
+// Blowfish and CAST5 live in OpenSSL's legacy provider. Loaded once and
+// unloaded at exit, before OpenSSL's own cleanup (registered earlier, so
+// it runs later), which otherwise leaves the provider's context allocated.
+OSSL_PROVIDER* g_default_provider = nullptr;
+OSSL_PROVIDER* g_legacy_provider = nullptr;
+
 bool load_legacy_provider() {
     static const bool ok = [] {
-        OSSL_PROVIDER_load(nullptr, "default");
-        return OSSL_PROVIDER_load(nullptr, "legacy") != nullptr;
+        g_default_provider = OSSL_PROVIDER_load(nullptr, "default");
+        g_legacy_provider = OSSL_PROVIDER_load(nullptr, "legacy");
+        std::atexit([] {
+            if (g_legacy_provider) OSSL_PROVIDER_unload(g_legacy_provider);
+            if (g_default_provider) OSSL_PROVIDER_unload(g_default_provider);
+            g_legacy_provider = g_default_provider = nullptr;
+        });
+        return g_legacy_provider != nullptr;
     }();
     return ok;
 }

@@ -529,7 +529,11 @@ IPStacks lookup_ipv46(const std::string& domain, int retry, const std::vector<st
     for (const auto& ip : ips) (ip.find(':') == std::string::npos ? st.IPv4 : st.IPv6).push_back(ip);
     if (st.count() > 0) {
         std::lock_guard<std::mutex> lk(g_cache_mu);
-        g_cache[token] = {st, std::chrono::steady_clock::now() + std::chrono::minutes(1)};
+        const auto now = std::chrono::steady_clock::now();
+        // Drop expired entries too: a long-running server sees an
+        // unbounded set of names, most of them never asked for again.
+        std::erase_if(g_cache, [&](const auto& kv) { return kv.second.expires <= now; });
+        g_cache[token] = {st, now + std::chrono::minutes(1)};
     } else {
         log::warn("DNS Resolver | fail to resolve domain={}", domain);
     }

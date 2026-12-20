@@ -166,6 +166,7 @@ std::string resolve_ech(const std::string& name) {
     std::string list = net::dns_lookup_ech(name);
     if (list.empty()) fail("ECH: no ECH config in the HTTPS record of " + name);
     std::lock_guard lk(mu);
+    std::erase_if(cache, [&](const auto& kv) { return now - kv.second.at >= std::chrono::minutes(1); });
     cache[name] = Entry{list, now};
     return list;
 }

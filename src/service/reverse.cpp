@@ -145,7 +145,10 @@ struct Slot {
     std::shared_ptr<EndpointPool> pool;
     Activity activity;
     Signal retire;
-    std::shared_ptr<Supervisor> sup;
+    // Weak: a slot's exit event can still sit in the supervisor's queue
+    // after the supervisor returned, and a strong reference there would
+    // keep both alive forever.
+    std::weak_ptr<Supervisor> sup;
     std::string name() const { return "Slot " + std::to_string(id); }
 };
 using SlotPtr = std::shared_ptr<Slot>;
@@ -262,7 +265,7 @@ Result run_session(const SlotPtr& slot) {
         conn->close();
         return {Outcome::Error, err};
     }
-    slot->sup->post(EvAck{*ack});
+    if (auto sup = slot->sup.lock()) sup->post(EvAck{*ack});
 
     auto hb = heartbeat_of(*ack);
     log::warn(
@@ -426,7 +429,7 @@ void Supervisor::run() {
         slots.push_back(s);
         std::thread([s] {
             Result r = retry_loop(s->label, s->name(), [&] { return run_session(s); }, &s->retire);
-            s->sup->post(EvExited{s, r.outcome == Outcome::RetiredAutonomous});
+            if (auto sup = s->sup.lock()) sup->post(EvExited{s, r.outcome == Outcome::RetiredAutonomous});
         }).detach();
     };
     auto grow_to = [&](int target) {
