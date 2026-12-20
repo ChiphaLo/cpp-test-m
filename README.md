@@ -57,7 +57,7 @@ ctest --test-dir build --output-on-failure
 - **测试项**：全部上游 matrix —— `TEST_PING_*`、`TEST_HTTP_CODE`、`SPEED_*` / `USPEED_*`、`UDP_TYPE`（STUN NAT 类型）、
   `GEOIP_INBOUND` / `GEOIP_OUTBOUND`（在线查询或本地 mmdb）、`TEST_HIJACK_DETECTION`、`TEST_SCRIPT`、`DEBUG_SLEEP`。
 - **脚本引擎**：QuickJS-ng 运行上游的 `predefined.js`、默认 GeoIP / IP 脚本，提供 `print`、`console`、`fetch`、`netcat` 等宿主函数。
-- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，原生支持 SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VMess、VLESS、GostRelay、X365、Hysteria2 和 TUIC；DNS 服务列表包含 `mihomo://<base64 YAML>` 时，按其中的 hosts/nameserver 解析并改写节点 `server`，同时保留原域名用于 SNI。
+- **代理（Clash vendor）**：解析 mihomo 单节点 YAML，上游 miaospeed 白名单里的 23 种代理全部原生实现（Shadowsocks、ShadowsocksR、Snell、SOCKS5、HTTP、VMess、Trojan、VLESS、Hysteria、Hysteria2、TUIC、WireGuard、SSH、Mieru、AnyTLS、Sudoku、Masque、TrustTunnel、GostRelay、ShadowQuic、X365、Miu、OpenVPN），各自的选项与传输见下文；DNS 服务列表包含 `mihomo://<base64 YAML>` 时，按其中的 hosts/nameserver 解析并改写节点 `server`，同时保留原域名用于 SNI。
 - **命令行**：`server` / `script` / `misc` / `-version`，参数解析行为与 Go `flag` 包一致。
 
 ## VMess 与 VLESS 的支持范围
