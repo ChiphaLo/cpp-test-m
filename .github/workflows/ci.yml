@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    # Debian 13 provides OpenSSL 3.5's QUIC TLS callbacks.
+    # NET_ADMIN and /dev/net/tun let the OpenVPN interop server create its tun device.
+    container:
+      image: debian:trixie
+      options: --cap-add=NET_ADMIN --device=/dev/net/tun
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl build-essential cmake ninja-build libssl-dev zlib1g-dev \
+            libboost-dev libyaml-cpp-dev libmaxminddb-dev libgtest-dev libnghttp2-dev libssh2-1-dev openvpn
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build the mihomo interop server
+        run: scripts/build_mihomo.sh "$RUNNER_TEMP/mihomo"
+      - name: Build the SSH interop server
+        run: scripts/build_test_sshd.sh "$RUNNER_TEMP/sshd"
+      - name: Build the Hysteria v1 interop server
+        run: scripts/build_hysteria1.sh "$RUNNER_TEMP/hysteria1"
+      - name: Build the WireGuard interop server
+        run: scripts/build_wgserver.sh "$RUNNER_TEMP/wgserver"
+      - name: Build the Miu interop server
+        run: scripts/build_miuserver.sh "$RUNNER_TEMP/miuserver"
+      - name: Build the XHTTP HTTP/3 interop server
+        run: scripts/build_xhttph3server.sh "$RUNNER_TEMP/xhttph3server"
+      - name: Build the MASQUE interop server
+        run: scripts/build_masqueserver.sh "$RUNNER_TEMP/masqueserver"
+      - name: Build the TLSMirror carrier server
+        run: scripts/build_tlsserver.sh "$RUNNER_TEMP/tlsserver"
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Unit and e2e tests
+        env:
+          MIAOSPEED_TEST_MIHOMO: ${{ runner.temp }}/mihomo
+        run: ctest --test-dir build --output-on-failure -LE interop
+      - name: Interop tests against mihomo
+        env:
+          MIAOSPEED_TEST_MIHOMO: ${{ runner.temp }}/mihomo
+          MIAOSPEED_TEST_SSHD: ${{ runner.temp }}/sshd
+          MIAOSPEED_TEST_HYSTERIA1: ${{ runner.temp }}/hysteria1
+          MIAOSPEED_TEST_WGSERVER: ${{ runner.temp }}/wgserver
+          MIAOSPEED_TEST_MIUSERVER: ${{ runner.temp }}/miuserver
+          MIAOSPEED_TEST_XHTTPH3: ${{ runner.temp }}/xhttph3server
+          MIAOSPEED_TEST_MASQUE: ${{ runner.temp }}/masqueserver
+          MIAOSPEED_TEST_TLSSERVER: ${{ runner.temp }}/tlsserver
+          MIAOSPEED_TEST_OPENVPN: /usr/sbin/openvpn
+        run: ctest --test-dir build --output-on-failure -L interop -j4
