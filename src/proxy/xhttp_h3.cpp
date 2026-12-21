@@ -382,6 +382,11 @@ std::shared_ptr<Connection> connect(const Opts& opts, const std::string& server,
     const Opts o(n);
     QuicOptions options(o);
     options.alpn = {"h3"};
+    // mihomo's XHTTP quic.Config under http3.Transport: no server-opened
+    // bidi streams, a 300 s idle timeout and QUIC DATAGRAMs left off.
+    options.incoming_bidi_streams = 0;
+    options.idle_timeout_ms = 300000;
+    options.max_datagram_frame = 0;
     options.keep_alive_ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(keep_alive).count());
     return connect(o, options, dl);

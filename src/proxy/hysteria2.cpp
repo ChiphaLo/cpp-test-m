@@ -1,4 +1,5 @@
 #include "proxy/hysteria2.hpp"
+#include "proxy/quic_shared.hpp"
 #include "proxy/hysteria2_realm.hpp"
 
 #include <nghttp2/nghttp2.h>
@@ -495,6 +496,21 @@ public:
         // Start with BBR. Only authenticated peers can negotiate a Brutal rate.
         up_ = bandwidth(o.str("up"));
         quic_.congestion = "bbr";
+        // sing-quic hysteria2 client defaults: 8 MiB stream and 20 MiB
+        // connection windows (fixed unless configured), a 30 s idle timeout,
+        // 10 s keep-alives and path MTU discovery on Linux.
+        constexpr std::uint64_t kStreamWindow = 8388608, kConnWindow = kStreamWindow * 5 / 2;
+        const auto window = [&](const char* key, std::uint64_t fallback) {
+            const auto v = quic_uint_option(o, key);
+            return v ? std::uint64_t(v) : fallback;
+        };
+        quic_.initial_rx_stream_window = window("initial-stream-receive-window", kStreamWindow);
+        quic_.max_rx_stream_window = window("max-stream-receive-window", kStreamWindow);
+        quic_.initial_rx_conn_window = window("initial-connection-receive-window", kConnWindow);
+        quic_.max_rx_conn_window = window("max-connection-receive-window", kConnWindow);
+        quic_.idle_timeout_ms = 30000;
+        quic_.keep_alive_ms = 10000;
+        quic_.path_mtu_discovery = true;
         const auto obfs = o.str("obfs");
         if (!obfs.empty()) {
             const auto key = o.str("obfs-password");
@@ -518,7 +534,13 @@ public:
     std::string type_name() const override { return "Hysteria2"; }
     bool supports_udp() const override { return true; }
     StreamPtr dial(const std::string& host, std::uint16_t port, Deadline dl) override {
-        return connect(dl).dial(host, port, dl);
+        // As sing-quic's client: TCP requests share one authenticated
+        // connection, opened again only after it has failed.
+        auto conn = shared_.get(dl, [&] {
+            return std::make_shared<SharedQuic>(connect(dl).take_session(),
+                                                std::chrono::milliseconds(quic_.keep_alive_ms));
+        });
+        return hy2::tcp_request(conn->open(dl), host, port, dl);
     }
     PacketConnPtr listen_packet(Deadline dl) override { return connect(dl).packets(mtu_); }
 
@@ -536,6 +558,7 @@ private:
     unsigned timeout_;
     QuicOptions quic_;
     std::optional<hy2::Realm> realm_;
+    mutable SharedQuicSlot shared_;
 };
 
 }  // namespace
@@ -581,14 +604,17 @@ hy2::Connection::Connection(QuicPtr session, std::string_view password, std::uin
     session_->activate_hysteria2(result.automatic ? 0 : send_bps);
 }
 
-StreamPtr hy2::Connection::dial(const std::string& host, std::uint16_t port, Deadline dl) {
+StreamPtr hy2::tcp_request(StreamPtr stream, const std::string& host, std::uint16_t port, Deadline dl) {
     std::string request;
     put_quic_varint(request, 0x401);
     put_string(request, destination(host, port));
     put_string(request, padding(64, 512));
-    auto stream = session_->open_bidi(dl);
     stream->write_all(request, dl);
     return std::make_unique<TcpStream>(std::move(stream));
+}
+
+StreamPtr hy2::Connection::dial(const std::string& host, std::uint16_t port, Deadline dl) {
+    return tcp_request(session_->open_bidi(dl), host, port, dl);
 }
 
 PacketConnPtr hy2::Connection::packets(std::size_t mtu) {

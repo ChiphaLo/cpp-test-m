@@ -619,6 +619,7 @@ public:
         quic_ = std::make_unique<QuicOptions>(quic_opts_);
         quic_->alpn = {"h3"};
         quic_->keep_alive_ms = 30000;
+        quic_->initial_packet_size = 1242;  // mihomo's quic.Config for MASQUE
         quic_->cid_length = 20;  // without it the backend occasionally closes with PROTOCOL_VIOLATION
         quic_->incremental_uni = true;
         const auto cc = o.str("congestion-controller");

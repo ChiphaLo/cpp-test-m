@@ -166,6 +166,7 @@ Sample ping_via_trace(const vendors::VendorPtr& p, const std::string& url, net::
     o.sni = u->host;
     o.tls13_only = true;
     o.embedded_roots_only = true;
+    o.profile = net::TlsProfile::Probe;
     auto tlsStart = Clock::now();
     auto s = net::tls_client(std::move(raw), o, std::min(dl, Clock::now() + std::chrono::seconds(3)));
     auto tlsEnd = Clock::now();

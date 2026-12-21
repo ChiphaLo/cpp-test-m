@@ -206,6 +206,11 @@ OutboundPtr make_trusttunnel(const Opts& o, std::string& err) {
             outbound->quic_options = std::make_unique<QuicOptions>(o);
             outbound->quic_options->alpn = alpn;
             outbound->quic_options->incremental_uni = true;
+            // mihomo's TrustTunnel quic.Config under http3.Transport: Chrome's
+            // 128 KiB initial stream window, a 74 s idle timeout, no DATAGRAMs.
+            outbound->quic_options->initial_rx_stream_window = 131072;
+            outbound->quic_options->idle_timeout_ms = 74000;
+            outbound->quic_options->max_datagram_frame = 0;
             outbound->h3_pool = std::make_unique<trusttunnel::H3Pool>(o);
             const auto cc = o.str("congestion-controller");
             outbound->quic_options->congestion =

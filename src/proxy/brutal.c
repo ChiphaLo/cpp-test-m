@@ -128,3 +128,22 @@ void ms_quic_update_tx_time(ngtcp2_conn *conn, ngtcp2_tstamp now) {
     conn->tx.pacing.next_ts = wait ? now + wait : UINT64_MAX;
     conn->tx.pacing.compensation = 0;
 }
+
+void ms_quic_set_packet_sizes(ngtcp2_conn *conn, size_t base, size_t max, int pmtud) {
+    const ngtcp2_transport_params *remote = conn->remote.transport_params;
+    if (remote && remote->max_udp_payload_size < base) base = (size_t)remote->max_udp_payload_size;
+    if (base < NGTCP2_MAX_UDP_PAYLOAD_SIZE) base = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+    conn->local.settings.no_tx_udp_payload_size_shaping = 0;
+    conn->local.settings.max_tx_udp_payload_size = pmtud && max > base ? max : base;
+    conn->dcid.current.max_udp_payload_size = base;
+    conn->cstat.max_tx_udp_payload_size = base;
+    if (!pmtud || max <= base) return;
+    conn->local.settings.no_pmtud = 0;
+    // The client starts PMTUD itself when it enters the post-handshake state;
+    // only start it here if that transition has already happened.
+    if (conn->state == NGTCP2_CS_POST_HANDSHAKE && !conn->pmtud) ngtcp2_conn_start_pmtud(conn);
+}
+
+void ms_quic_plain_initial_crypto(ngtcp2_conn *conn) {
+    conn->flags &= ~(uint32_t)NGTCP2_CONN_FLAG_CRUMBLE_INITIAL_CRYPTO;
+}

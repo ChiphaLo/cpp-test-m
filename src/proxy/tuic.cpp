@@ -1,6 +1,7 @@
 // TUIC v4/v5 client. Authentication and packet streams are unidirectional.
 // TCP and sing UDP-over-stream use a bidirectional CONNECT stream.
 #include "proxy/tuic.hpp"
+#include "proxy/quic_shared.hpp"
 
 #include <arpa/inet.h>
 
@@ -275,11 +276,33 @@ public:
         timeout_ = quic_uint_option(o, "request-timeout");
         if (!timeout_) timeout_ = 8000;
         const auto size = quic_uint_option(o, "max-udp-relay-packet-size");
-        const auto frame = quic_uint_option(o, "max-datagram-frame-size");
-        const unsigned overhead = version_ == TuicVersion::V5 ? 29 : 27;  // IPv6 endpoint
+        auto frame = quic_uint_option(o, "max-datagram-frame-size");
+        // mihomo's PacketOverHead (v4 and v5 alike): a packet command with an
+        // IPv6 endpoint as its BytesLen counts it.
+        constexpr unsigned overhead = 27;
         if (size > 65535 || (frame && frame <= overhead))
             fail("tuic: invalid UDP relay size");
-        max_payload_ = std::min(1400 - overhead, frame ? frame - overhead : size ? size : 1252);
+        if (!frame) frame = (size ? size : 1252) + overhead;
+        frame = std::min(frame, 1400u);
+        max_payload_ = frame - overhead;
+        // mihomo's quic.Config for TUIC: the datagram limit above, 1.1x
+        // max-open-streams in each direction, the receive windows (fixed when
+        // configured, else 1/10 of 15 MB and 64 MB auto-tuned up to them),
+        // heartbeat-interval as the keep-alive and PMTUD unless disabled.
+        quic_.max_datagram_frame = frame;
+        auto streams = std::uint64_t(quic_uint_option(o, "max-open-streams"));
+        if (!streams) streams = 100;
+        quic_.incoming_bidi_streams = quic_.incoming_uni_streams = streams + (streams + 9) / 10;
+        constexpr std::uint64_t kStreamWindow = 15728640, kConnWindow = 67108864;
+        const auto stream_window = quic_uint_option(o, "recv-window-conn");
+        const auto conn_window = quic_uint_option(o, "recv-window");
+        quic_.initial_rx_stream_window = stream_window ? stream_window : kStreamWindow / 10;
+        quic_.max_rx_stream_window = stream_window ? stream_window : kStreamWindow;
+        quic_.initial_rx_conn_window = conn_window ? conn_window : kConnWindow / 10;
+        quic_.max_rx_conn_window = conn_window ? conn_window : kConnWindow;
+        const auto heartbeat = quic_uint_option(o, "heartbeat-interval");
+        quic_.keep_alive_ms = heartbeat ? heartbeat : 10000;
+        quic_.path_mtu_discovery = !o.boolean("disable-mtu-discovery");
     }
 
     std::string type_name() const override { return "Tuic"; }
@@ -303,8 +326,12 @@ public:
 
 private:
     StreamPtr tunnel(const std::string& target, Deadline dl) const {
-        auto session = connect(dl);
-        auto stream = session->open_bidi(dl);
+        // As mihomo's TUIC client: streams share one authenticated
+        // connection, opened again only after it has failed.
+        auto conn = shared_.get(dl, [&] {
+            return std::make_shared<SharedQuic>(connect(dl), std::chrono::milliseconds(quic_.keep_alive_ms));
+        });
+        auto stream = conn->open(dl);
         stream->write_all(command(version_, kConnect) + target, dl);
         if (version_ == TuicVersion::V5) return stream;  // v5 has no CONNECT response
         auto v4 = std::make_unique<V4Stream>(std::move(stream), timeout_);
@@ -324,6 +351,7 @@ private:
 
     Opts opts_;
     QuicOptions quic_;
+    mutable SharedQuicSlot shared_;
     TuicVersion version_;
     TuicRelay mode_ = TuicRelay::Native;
     unsigned uot_version_ = 0;

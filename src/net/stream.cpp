@@ -3,10 +3,14 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <boost/asio.hpp>
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 
 namespace ms::net {
@@ -258,6 +262,23 @@ public:
     }
 
     void send_to(const void* buf, std::size_t n, const Endpoint& to, Deadline dl) override {
+        // Fast path for a peer sent to before: no address parsing and, while
+        // the socket buffer has room, no event loop round trip.
+        if (to.port == last_to_port_ && to.host == last_to_host_) {
+            const auto r = ::sendto(sock_.native_handle(), buf, n, MSG_DONTWAIT, last_to_.data(),
+                                    static_cast<socklen_t>(last_to_.size()));
+            if (r == static_cast<ssize_t>(n)) return;
+            if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                const error_code e(errno, asio::error::get_system_category());
+                throw NetError(kind_of(e), "udp write: " + e.message());
+            }
+            error_code sec = asio::error::would_block, ec;
+            sock_.async_send_to(asio::buffer(buf, n), last_to_, [&](const error_code& e, std::size_t) { sec = e; });
+            if (!run_until(ioc_, dl, [&] { sock_.cancel(ec); }) && sec)
+                throw NetError(NetError::Kind::Timeout, "udp write: i/o timeout");
+            if (sec) throw NetError(kind_of(sec), "udp write: " + sec.message());
+            return;
+        }
         error_code ec;
         auto addr = asio::ip::make_address(to.host, ec);
         if (ec) {
@@ -266,6 +287,11 @@ public:
             addr = asio::ip::make_address(ips.front(), ec);
         }
         if (addr.is_v4() && v6_) addr = asio::ip::make_address_v6(asio::ip::v4_mapped, addr.to_v4());
+        if (!ec) {
+            last_to_ = udp::endpoint(addr, to.port);
+            last_to_host_ = to.host;
+            last_to_port_ = to.port;
+        }
         error_code sec = asio::error::would_block;
         sock_.async_send_to(asio::buffer(buf, n), udp::endpoint(addr, to.port),
                             [&](const error_code& e, std::size_t) { sec = e; });
@@ -274,31 +300,35 @@ public:
         if (sec) throw NetError(kind_of(sec), "udp write: " + sec.message());
     }
 
+    // Reads bypass asio's reactor: a datagram is taken with a non-blocking
+    // recvfrom, and otherwise the socket is polled together with an eventfd
+    // that interrupt() signals. asio only ever sends on this socket, so its
+    // speculative-read state can never miss datagrams that were queued.
     std::size_t recv_from(void* buf, std::size_t n, Endpoint& from, Deadline dl) override {
-        if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "udp read: interrupted");
-        udp::endpoint sender;
-        error_code rec = asio::error::would_block;
-        std::size_t got = 0;
-        sock_.async_receive_from(asio::buffer(buf, n), sender, [&](const error_code& e, std::size_t k) {
-            rec = e;
-            got = k;
-        });
-        error_code ig;
-        // A receive may win the race with cancel(). run_until drains the
-        // completion handler in either case. Never discard a packet that
-        // already left the socket queue when a short QUIC timer fired.
-        reading_ = true;
-        const bool done = run_until(ioc_, dl, [&] { sock_.cancel(ig); });
-        reading_ = false;
-        if (!done && rec) throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
-        if (rec == asio::error::operation_aborted && interrupted_.exchange(false))
-            throw NetError(NetError::Kind::Timeout, "udp read: interrupted");
-        if (rec) throw NetError(kind_of(rec), "udp read: " + rec.message());
-        auto a = sender.address();
-        if (a.is_v6() && a.to_v6().is_v4_mapped()) a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
-        from.host = a.to_string();
-        from.port = sender.port();
-        return got;
+        for (;;) {
+            if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "udp read: interrupted");
+            std::size_t got = 0;
+            if (read_now(buf, n, got, from)) return got;
+            const auto now = Clock::now();
+            if (now >= dl) throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
+            const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(dl - now);
+            timespec ts{static_cast<time_t>(wait.count() / 1000000000), static_cast<long>(wait.count() % 1000000000)};
+            pollfd fds[2] = {{sock_.native_handle(), POLLIN, 0}, {wake_fd_, POLLIN, 0}};
+            const int r = ::ppoll(fds, wake_fd_ >= 0 ? 2 : 1, &ts, nullptr);
+            if (r < 0 && errno != EINTR) {
+                const error_code e(errno, asio::error::get_system_category());
+                throw NetError(kind_of(e), "udp read: " + e.message());
+            }
+            if (r > 0 && wake_fd_ >= 0 && (fds[1].revents & POLLIN)) {
+                std::uint64_t v;
+                [[maybe_unused]] const auto ig = ::read(wake_fd_, &v, sizeof v);
+            }
+        }
+    }
+
+    bool try_recv_from(void* buf, std::size_t n, std::size_t& got, Endpoint& from) override {
+        if (interrupted_.load()) return false;
+        return read_now(buf, n, got, from);
     }
 
     void close() override {
@@ -314,18 +344,47 @@ public:
 
     void interrupt() override {
         interrupted_ = true;
-        asio::post(ioc_, [this] {
-            error_code ig;
-            if (reading_) sock_.cancel(ig);
-        });
+        if (wake_fd_ >= 0) {
+            const std::uint64_t one = 1;
+            [[maybe_unused]] const auto ig = ::write(wake_fd_, &one, sizeof one);
+        }
+    }
+
+    ~UdpConn() override {
+        if (wake_fd_ >= 0) ::close(wake_fd_);
     }
 
 private:
+    bool read_now(void* buf, std::size_t n, std::size_t& got, Endpoint& from) {
+        udp::endpoint sender;
+        socklen_t len = static_cast<socklen_t>(sender.capacity());
+        const auto r = ::recvfrom(sock_.native_handle(), buf, n, MSG_DONTWAIT, sender.data(), &len);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return false;
+            const error_code e(errno, asio::error::get_system_category());
+            throw NetError(kind_of(e), "udp read: " + e.message());
+        }
+        sender.resize(len);
+        got = static_cast<std::size_t>(r);
+        if (sender != last_from_) {
+            auto a = sender.address();
+            if (a.is_v6() && a.to_v6().is_v4_mapped()) a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+            last_from_ep_ = {a.to_string(), sender.port()};
+            last_from_ = sender;
+        }
+        from = last_from_ep_;
+        return true;
+    }
+
     asio::io_context ioc_{1};
     udp::socket sock_;
+    int wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    udp::endpoint last_to_, last_from_;
+    std::string last_to_host_;
+    std::uint16_t last_to_port_ = 0;
+    Endpoint last_from_ep_;
     bool v6_ = false;
     std::atomic<bool> interrupted_{false};
-    bool reading_ = false;
 };
 
 }  // namespace

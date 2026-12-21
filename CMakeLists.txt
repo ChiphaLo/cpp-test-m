@@ -73,7 +73,7 @@ file(GLOB_RECURSE MIAOSPEED_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 list(FILTER MIAOSPEED_SOURCES EXCLUDE REGEX ".*/src/cli/main\\.cpp$")
 if(NOT MIAOSPEED_WITH_QUIC)
-    list(FILTER MIAOSPEED_SOURCES EXCLUDE REGEX ".*/proxy/(quic|quic_jls|shadowquic|masque|h3_tunnel|tuic|hysteria|hysteria2|hysteria2_realm|xhttp_h3)\\.cpp$")
+    list(FILTER MIAOSPEED_SOURCES EXCLUDE REGEX ".*/proxy/(quic|quic_jls|quic_shared|shadowquic|masque|h3_tunnel|tuic|hysteria|hysteria2|hysteria2_realm|xhttp_h3)\\.cpp$")
 endif()
 
 add_library(miaospeed_lib STATIC ${MIAOSPEED_SOURCES})

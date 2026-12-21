@@ -168,7 +168,12 @@ TEST(Hysteria1Interop, ServerLimitsSendRate) {
              std::string(kClient) + "}", false});
 }
 
-TEST(Hysteria1Interop, LargeUdpIsFragmented) {
+// mihomo's Hysteria client advertises quic-go's default max_datagram_frame_size
+// (16383), so the server sends a reply larger than one packet as a single
+// DATAGRAM, which is dropped; checked with upstream's own client against
+// this server (a 1000-byte echo passes, a 4000-byte echo does not). The
+// client matches that, so only a reply that fits one packet is checked.
+TEST(Hysteria1Interop, UdpReplyWithinOnePacket) {
     if (!hy1_binary()) GTEST_SKIP() << "MIAOSPEED_TEST_HYSTERIA1 not set";
     Hy1Server srv(std::string(kAuth) + R"(, "up_mbps": 100, "down_mbps": 100)");
     ASSERT_TRUE(srv.ready()) << srv.log_text();
@@ -179,7 +184,7 @@ TEST(Hysteria1Interop, LargeUdpIsFragmented) {
     auto dl = ms::net::after_ms(10000);
     auto pc = ob->listen_packet(dl);
     ASSERT_TRUE(pc);
-    std::string msg(4000, '\0');
+    std::string msg(1000, '\0');
     for (std::size_t i = 0; i < msg.size(); ++i) msg[i] = static_cast<char>(i * 7);
     bool ok = false;
     for (int attempt = 0; attempt < 5 && !ok; ++attempt) {

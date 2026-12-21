@@ -1,4 +1,5 @@
 #include "proxy/minitls.hpp"
+#include "net/tls_internal.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -255,23 +256,8 @@ private:
     std::size_t off_ = 0;
 };
 
-X509_STORE* root_store() {
-    static std::once_flag once;
-    static X509_STORE* store = nullptr;
-    std::call_once(once, [] {
-        store = X509_STORE_new();
-        const auto pem = ms::resources::ca_certificates;
-        BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-        while (X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
-            X509_STORE_add_cert(store, cert);
-            X509_free(cert);
-        }
-        BIO_free(bio);
-        X509_STORE_set_default_paths(store);
-        ERR_clear_error();
-    });
-    return store;
-}
+// The same roots as every other TLS client here, loaded once.
+X509_STORE* root_store() { return net::shared_root_store(false); }
 
 
 bool is_ip(const std::string& s) {

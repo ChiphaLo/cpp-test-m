@@ -93,6 +93,12 @@ public:
     virtual void send_to(const void* buf, std::size_t n, const Endpoint& to, Deadline dl) = 0;
     // Returns bytes received and fills `from` with the sender ("ip", port).
     virtual std::size_t recv_from(void* buf, std::size_t n, Endpoint& from, Deadline dl) = 0;
+    // A datagram that is already queued, without waiting: false if none is
+    // (or if this connection cannot tell). Lets a reader drain a burst.
+    virtual bool try_recv_from(void*, std::size_t, std::size_t&, Endpoint&) { return false; }
+    // Raises the kernel's receive and send buffers to at least `bytes` where
+    // it can (quic-go's setReceiveBuffer/setSendBuffer); no-op otherwise.
+    virtual void grow_buffers(std::size_t) {}
     virtual void close() = 0;
     // Local address as seen by the peer side of this hop.
     virtual Endpoint local_endpoint() const { return {}; }
