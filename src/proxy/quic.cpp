@@ -663,6 +663,10 @@ private:
             } catch (const NetError& e) {
                 if (!e.timeout() || until == dl) throw;
             }
+        } else if (!udp_.conn->try_recv_from(in_.data(), in_.size(), n, from)) {
+            // A timer is already due: still take what has arrived, so that a
+            // timer that stays due cannot keep queued packets unread.
+            n = 0;
         }
         if (n) {
             deliver(n, from);
