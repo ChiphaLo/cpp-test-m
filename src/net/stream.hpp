@@ -74,6 +74,8 @@ class ReadCooperation {
 public:
     explicit ReadCooperation(std::function<void()> callback);
     ~ReadCooperation();
+    // Whether reads on this thread call back between waits.
+    static bool active();
     ReadCooperation(const ReadCooperation&) = delete;
     ReadCooperation& operator=(const ReadCooperation&) = delete;
 

@@ -11,7 +11,7 @@ namespace ms::service {
 class Server {
 public:
     // Uses the global configuration; `tls` is used when -mtls is on.
-    explicit Server(std::shared_ptr<boost::asio::ssl::context> tls = nullptr);
+    explicit Server(std::shared_ptr<boost::asio::ssl::context> tls = nullptr, std::uint64_t max_connections = 32);
     ~Server();
     void start();  // throws on bind failure
     void stop();

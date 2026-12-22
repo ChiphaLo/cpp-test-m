@@ -96,6 +96,9 @@ public:
 
     auto& lowest() { return beast::get_lowest_layer(*ws_); }
 
+    // Installed before the I/O thread starts. finish() fires exactly once.
+    std::function<void()> on_closed;
+
     void start_thread() {
         thread_ = std::thread([this] { ioc_.run(); });
     }
@@ -177,6 +180,17 @@ public:
         if (!inbox_.empty()) {
             std::string m = std::move(inbox_.front());
             inbox_.pop_front();
+            inbox_bytes_ -= m.size();
+            if (paused_ && inbox_.size() <= 8 && inbox_bytes_ <= 16 * 1024 * 1024) {
+                paused_ = false;
+                asio::post(ioc_, [this] {
+                    if (ended_io_) return;
+                    pause_timer_.cancel();
+                    read_paused_ = false;
+                    last_pong_ = std::chrono::steady_clock::now();
+                    do_read();
+                });
+            }
             return m;
         }
         return std::nullopt;
@@ -353,13 +367,26 @@ private:
                 }
                 return finish(std::move(e));
             }
+            bool pause;
             {
                 std::lock_guard lk(mu_);
+                if (ended_io_) return;
                 inbox_.push_back(beast::buffers_to_string(rbuf_.data()));
+                inbox_bytes_ += inbox_.back().size();
+                // Keep the existing 256 MiB single-message limit. A single
+                // large message may cross the byte watermark, then reads stop.
+                pause = paused_ = inbox_.size() >= 16 || inbox_bytes_ >= 32 * 1024 * 1024;
             }
             rbuf_.consume(rbuf_.size());
             cv_.notify_all();
-            do_read();
+            if (!pause) return do_read();
+            // Beast consumes control frames only during a read. Don't count
+            // local backpressure as a lost heartbeat, but bound stalled peers.
+            read_paused_ = true;
+            pause_timer_.expires_after(std::chrono::seconds(60));
+            pause_timer_.async_wait([this](error_code error) {
+                if (!error && read_paused_ && !ended_io_) finish_with("receive queue stalled");
+            });
         });
     }
 
@@ -386,7 +413,7 @@ private:
         ping_timer_.expires_after(ka_interval_);
         ping_timer_.async_wait([this](error_code ec) {
             if (ec || ended_io_) return;
-            if (!pinging_) {
+            if (!read_paused_ && !pinging_) {
                 pinging_ = true;
                 ws_->async_ping({}, [this](error_code ec) {
                     pinging_ = false;
@@ -403,7 +430,7 @@ private:
         deadline_timer_.expires_after(step);
         deadline_timer_.async_wait([this](error_code ec) {
             if (ec || ended_io_) return;
-            if (std::chrono::steady_clock::now() - last_pong_ > ka_window_) return finish_with("read: i/o timeout");
+            if (!read_paused_ && std::chrono::steady_clock::now() - last_pong_ > ka_window_) return finish_with("read: i/o timeout");
             schedule_deadline_check();
         });
     }
@@ -422,6 +449,8 @@ private:
         error_code ig;
         lowest().socket().shutdown(asio::socket_base::shutdown_both, ig);
         lowest().close();
+        if (on_closed) on_closed();
+        pause_timer_.cancel();
         ping_timer_.cancel();
         deadline_timer_.cancel();
         const std::size_t keep = writing_ ? 1 : 0;
@@ -446,6 +475,8 @@ private:
     std::deque<Out> outq_;
     bool writing_ = false;
     bool pinging_ = false;
+    bool read_paused_ = false;  // I/O thread only
+    asio::steady_timer pause_timer_{ioc_};
     bool ended_io_ = false;
     std::function<void()> ping_cb_;
     asio::steady_timer ping_timer_{ioc_};
@@ -458,6 +489,8 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::string> inbox_;
+    std::size_t inbox_bytes_ = 0;
+    bool paused_ = false;
     WsEnd end_;
 };
 
@@ -481,22 +514,65 @@ struct WsListener::Impl {
     std::thread thread;
     std::uint16_t port = 0;
 
+    // The listener may stop before detached sessions finish. Disarm the
+    // notification under the same lock used by close callbacks before join.
+    struct Notifications {
+        std::mutex mu;
+        std::function<void()> release;
+    };
+    std::shared_ptr<Notifications> notifications = std::make_shared<Notifications>();
+    std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work;
+    std::uint64_t active = 0;
+
+    bool at_capacity() const { return opt.max_connections && active >= opt.max_connections; }
+
+    void release_slot() {
+        const bool resume = at_capacity();
+        --active;
+        if (!resume) return;
+        if (tcp_acc && tcp_acc->is_open()) accept_tcp();
+        if (unix_acc && unix_acc->is_open()) accept_unix();
+    }
+
     template <class Conn>
     void hand_over(std::shared_ptr<Conn> conn) {
-        conn->start_thread();
-        auto allow = opt.allow;
-        auto on_upgrade = opt.on_upgrade;
-        conn->server_handshake(allow, [conn, on_upgrade](bool ok, std::string path) mutable {
-            // Leave the I/O thread: the session blocks, and the last
-            // reference must not be dropped on the connection's own thread.
-            std::thread([conn = std::move(conn), ok, path = std::move(path), on_upgrade]() mutable {
-                if (ok && on_upgrade) on_upgrade(conn, path);
-                conn.reset();
+        if (opt.max_connections) {
+            ++active;
+            conn->on_closed = [n = notifications] {
+                std::lock_guard lock(n->mu);
+                if (n->release) n->release();
+            };
+        }
+        // Create the session owner before scheduling any handshake callback.
+        // On thread creation failure there is no last-reference drop on the
+        // connection I/O thread and the listener gets its slot back.
+        try {
+            std::thread([conn, allow = opt.allow, upgrade = opt.on_upgrade]() mutable {
+                bool started = false;
+                try {
+                    conn->start_thread();
+                    started = true;
+                    auto ready = std::make_shared<std::promise<std::pair<bool, std::string>>>();
+                    auto result = ready->get_future();
+                    conn->server_handshake(std::move(allow), [ready](bool ok, std::string path) {
+                        ready->set_value({ok, std::move(path)});
+                    });
+                    auto [ok, path] = result.get();
+                    if (ok && upgrade) upgrade(conn, path);
+                } catch (const std::exception& e) {
+                    log::error("WebSocket session failed: {}", e.what());
+                    if (started) conn->close();
+                    else if (conn->on_closed) conn->on_closed();
+                }
             }).detach();
-        });
+        } catch (const std::system_error& e) {
+            if (opt.max_connections) --active;
+            log::error("WebSocket worker unavailable: {}", e.what());
+        }
     }
 
     void accept_tcp() {
+        if (!tcp_acc->is_open() || at_capacity()) return;
         if (opt.tls) {
             auto conn = std::make_shared<BeastConn<TlsLayer>>(opt.tls);
             auto& sock = conn->lowest().socket();
@@ -527,6 +603,7 @@ struct WsListener::Impl {
     }
 
     void accept_unix() {
+        if (!unix_acc->is_open() || at_capacity()) return;
         auto conn = std::make_shared<BeastConn<UnixLayer>>(nullptr);
         auto& sock = conn->lowest().socket();
         unix_acc->async_accept(sock, [this, conn](error_code ec) {
@@ -546,6 +623,8 @@ WsListener::~WsListener() { stop(); }
 
 void WsListener::start() {
     auto& im = *impl_;
+    im.work.emplace(im.ioc.get_executor());
+    im.notifications->release = [&im] { asio::post(im.ioc, [&im] { im.release_slot(); }); };
     const std::string& b = im.opt.binder;
     if (!b.empty() && b.front() == '/') {
         im.unix_acc.emplace(im.ioc);
@@ -602,6 +681,11 @@ void WsListener::stop() {
     if (!im.thread.joinable()) return;
     asio::post(im.ioc, [&im] {
         error_code ig;
+        {
+            std::lock_guard lock(im.notifications->mu);
+            im.notifications->release = {};
+        }
+        im.work.reset();
         if (im.tcp_acc) im.tcp_acc->close(ig);
         if (im.unix_acc) im.unix_acc->close(ig);
     });

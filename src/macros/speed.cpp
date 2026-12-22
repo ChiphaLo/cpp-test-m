@@ -1,4 +1,5 @@
 // SPEED / USPEED macros (service/macros/speed).
+#include "core/task_stop.hpp"
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -60,7 +61,7 @@ public:
         tokens_ = std::min(cap_, tokens_ + rate_ * std::chrono::duration<double>(now - last_).count());
         last_ = now;
         tokens_ -= static_cast<double>(n);
-        if (tokens_ < 0) std::this_thread::sleep_for(std::chrono::duration<double>(-tokens_ / rate_));
+        if (tokens_ < 0) core::task_sleep(std::chrono::duration<double>(-tokens_ / rate_));
     }
 
 private:
@@ -73,7 +74,7 @@ struct Worker {
     std::atomic<bool> cancelled{false};
     std::promise<void> ready;
     bool ready_set = false;
-    std::thread thread;
+    std::jthread thread;
     void signal_ready() {
         if (!ready_set) {
             ready_set = true;
@@ -85,9 +86,9 @@ struct Worker {
 void download_thread(Worker& w, std::vector<std::string> files, vendors::VendorPtr p, std::int64_t duration_s,
                      std::int64_t rate_limit) {
     auto deadline = Clock::now() + std::chrono::seconds(duration_s + 1);
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(128 * 1024);
     for (int i = 0; i < 100; ++i) {
-        if (w.cancelled || Clock::now() >= deadline) break;
+        if (core::cancelled() || w.cancelled || Clock::now() >= deadline) break;
         const std::string& file = files[static_cast<std::size_t>(i) % files.size()];
         net::HttpRequest req;
         req.url = file;
@@ -99,7 +100,7 @@ void download_thread(Worker& w, std::vector<std::string> files, vendors::VendorP
             std::optional<Bucket> bucket;
             if (rate_limit >= 1024) bucket.emplace(rate_limit);
             for (;;) {
-                if (w.cancelled) break;
+                if (core::cancelled() || w.cancelled) break;
                 std::size_t n = resp.conn->read_body(buf.data(), buf.size(), deadline);
                 if (n == 0) break;
                 if (bucket) bucket->wait(n);
@@ -115,9 +116,14 @@ void download_thread(Worker& w, std::vector<std::string> files, vendors::VendorP
 
 void upload_thread(Worker& w, std::string url, vendors::VendorPtr p, std::int64_t duration_s) {
     auto deadline = Clock::now() + std::chrono::seconds(duration_s + 3);
-    const std::string pattern(256 * 1024, '0');
+    // This upload payload is identical for every chunk. Build the wire
+    // representation once; count only the bytes of the HTTP body.
+    static constexpr std::size_t block = 256 * 1024;
+    static_assert(block == 0x40000);
+    static const std::string frame = std::string("40000\r\n") + std::string(block, '0') + "\r\n";
+    const bool pace = !core::gcfg().UnpacedUpload;
     for (int i = 0; i < 100; ++i) {
-        if (w.cancelled || Clock::now() >= deadline) break;
+        if (core::cancelled() || w.cancelled || Clock::now() >= deadline) break;
         // Each request lasts half the test. Upstream counts this in whole seconds
         // (timeoutSeconds/2), which is 0 for a 1 s test, so every request ended at
         // once and the result was 0 bytes; count in milliseconds instead.
@@ -131,10 +137,10 @@ void upload_thread(Worker& w, std::string url, vendors::VendorPtr p, std::int64_
             if (p && !p->operational()) throw net::NetError(net::NetError::Kind::Other, "proxy is not ready");
             auto resp = net::http_open(vendors::dialer_for(p), req, reqDeadline, [&](net::HttpConnection& c) {
                 for (;;) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    if (w.cancelled || Clock::now() >= reqDeadline) break;
-                    c.write_chunk(pattern.data(), pattern.size(), reqDeadline);
-                    w.counter.n += pattern.size();
+                    if (pace) core::task_sleep(std::chrono::milliseconds(10));
+                    if (core::cancelled() || w.cancelled || Clock::now() >= reqDeadline) break;
+                    c.stream().write_all(frame, reqDeadline);
+                    w.counter.n += block;
                 }
                 c.write_chunk(nullptr, 0, reqDeadline);
             });
@@ -146,8 +152,8 @@ void upload_thread(Worker& w, std::string url, vendors::VendorPtr p, std::int64_
             if (msg.find("timeout") == std::string::npos && msg.find("EOF") == std::string::npos)
                 log::debug("Upload Chunked Task | Request error: {}", msg);
         }
-        if (w.cancelled || Clock::now() >= deadline) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (core::cancelled() || w.cancelled || Clock::now() >= deadline) break;
+        core::task_sleep(std::chrono::milliseconds(50));
     }
     w.signal_ready();
 }
@@ -160,19 +166,37 @@ void measure(SpeedResult& out, std::int64_t duration_s, std::uint64_t threads,
     out = {};
     if (duration_s <= 0) return;  // upstream divides by zero here
     out.Speeds.assign(static_cast<std::size_t>(duration_s), 0);
+    std::stop_source workers_stop;
+    std::stop_callback propagate(core::task_token, [&] { workers_stop.request_stop(); });
     std::vector<std::unique_ptr<Worker>> workers;
     std::vector<std::future<void>> readies;
-    for (std::uint64_t i = 0; i < threads; ++i) {
+    workers.reserve(threads);
+    readies.reserve(threads);
+    for (std::uint64_t i = 0; i < threads && !core::cancelled(); ++i) {
         auto w = std::make_unique<Worker>();
         readies.push_back(w->ready.get_future());
         Worker* raw = w.get();
-        w->thread = std::thread([raw, &body] { body(*raw); });
+        try {
+            w->thread = std::jthread([raw, &body, token = workers_stop.get_token()] {
+                core::TaskScope scope(token);
+                try {
+                    body(*raw);
+                } catch (...) {
+                    raw->signal_ready();
+                    log::error("Speed worker failed");
+                }
+            });
+        } catch (...) {
+            workers_stop.request_stop();
+            for (auto& worker : workers) worker->thread.join();
+            throw;
+        }
         workers.push_back(std::move(w));
     }
     for (auto& f : readies) f.wait();
     for (auto& w : workers) w->counter.take();  // normalisation
-    for (std::int64_t t = 0; t < duration_s; ++t) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(990));
+    for (std::int64_t t = 0; t < duration_s && !core::cancelled(); ++t) {
+        core::task_sleep(std::chrono::milliseconds(990));
         std::uint64_t bytes = 0;
         for (std::size_t i = 0; i < workers.size(); ++i) {
             auto n = workers[i]->counter.take();
@@ -184,6 +208,7 @@ void measure(SpeedResult& out, std::int64_t duration_s, std::uint64_t threads,
         out.MaxSpeed = std::max(out.MaxSpeed, bytes);
     }
     out.AvgSpeed = out.TotalSize / static_cast<std::uint64_t>(duration_s);
+    workers_stop.request_stop();
     for (auto& w : workers) w->cancelled = true;
     for (auto& w : workers) w->thread.join();
 }

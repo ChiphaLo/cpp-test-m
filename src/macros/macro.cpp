@@ -1,5 +1,7 @@
+#include "core/task_stop.hpp"
 #include "macros/macro.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <regex>
@@ -45,7 +47,7 @@ std::string go_duration(std::chrono::milliseconds d) {
 void set_sleep_duration_for_tests(std::chrono::milliseconds d) { g_sleep = d; }
 
 void SleepMacro::run(const vendors::VendorPtr&, const protocol::SlaveRequest&) {
-    std::this_thread::sleep_for(g_sleep);
+    core::task_sleep(g_sleep);
     Value = "slept for " + go_duration(g_sleep) + " seconds";
 }
 
@@ -95,7 +97,7 @@ ScriptResult exec_script(const vendors::VendorPtr& p, const protocol::Script& sc
     ScriptResult s;
     engine::Vm vm(p, net::Network::Tcp);
     auto start = now_ms();
-    vm.set_timeout(std::chrono::milliseconds(static_cast<std::int64_t>(std::min<std::uint64_t>(script.TimeoutMillis, INT64_MAX))));
+    vm.set_timeout(std::chrono::milliseconds(static_cast<std::int64_t>(std::min<std::uint64_t>(script.TimeoutMillis ? script.TimeoutMillis : 30000, INT64_MAX))));
     vm.run(std::string(resources::predefined_js) + script.Content);
     auto ret = vm.call("handler");
     s.TimeElapsed = now_ms() - start;
@@ -107,6 +109,7 @@ ScriptResult format_extra_matrix(const std::string& script, const std::string& m
     ScriptResult s;
     if (script.empty()) return s;
     engine::Vm vm;
+    vm.set_timeout(std::chrono::seconds(5));
     vm.run(std::string(resources::predefined_js) + script);
     auto ret = vm.call("matrice_formatter", {engine::Arg::json(matrix_json)});
     if (!ret.ok()) ret = vm.call("matrix_extract", {engine::Arg::json(matrix_json)});
@@ -132,22 +135,46 @@ void ScriptMacro::run(const vendors::VendorPtr& proxy, const protocol::SlaveRequ
         for (const auto& s : *r.Configs.Scripts)
             if (s.Type == "media") scripts.push_back(&s);
     std::mutex mu;
-    std::vector<std::thread> workers;
-    for (const auto* s : scripts) {
-        workers.emplace_back([&, s] {
-            script_control().acquire();
+    if (scripts.empty()) return;
+    // Acquire capacity before spawning. One permit runs one worker which
+    // drains the shared index; no thread per script waiting on a semaphore.
+    auto& sem = script_control();
+    for (;;) {
+        if (core::cancelled()) return;
+        if (sem.try_acquire_for(std::chrono::milliseconds(20))) break;
+    }
+    std::atomic<std::size_t> next{0};
+    auto drain = [&, token = core::task_token] {
+        struct Permit {
+            ~Permit() { script_control().release(); }
+        } permit;
+        core::TaskScope scope(token);
+        while (!core::cancelled()) {
+            auto index = next.fetch_add(1);
+            if (index >= scripts.size()) break;
+            const auto* s = scripts[index];
             ScriptResult res;
             try {
                 res = script::exec_script(proxy, *s);
             } catch (const std::exception& e) {
                 log::error("Script | {}: {}", s->ID, e.what());
             }
-            script_control().release();
+            if (core::cancelled()) break;
             std::lock_guard lk(mu);
-            Store[s->ID] = res;
-        });
+            Store[s->ID] = std::move(res);
+        }
+    };
+    std::vector<std::jthread> workers;
+    for (std::size_t i = 1; i < scripts.size() && i < 64 && !core::cancelled(); ++i) {
+        if (!sem.try_acquire()) break;
+        try {
+            workers.emplace_back(drain);
+        } catch (...) {
+            sem.release();
+            break;  // already-acquired workers and caller can drain the rest
+        }
     }
-    for (auto& t : workers) t.join();
+    drain();
 }
 
 }  // namespace ms::macros

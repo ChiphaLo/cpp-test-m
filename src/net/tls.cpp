@@ -11,12 +11,17 @@
 #endif
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include "core/raw_buffer.hpp"
 #include "resources/embedded.hpp"
 
 namespace ms::net {
@@ -208,12 +213,21 @@ public:
                                                                    ? TlsContextKind::Probe
                                                                    : TlsContextKind::Proxy)),
             SSL_free);
-        auto rbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
-        auto wbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), BIO_free);
+        auto rbio = std::unique_ptr<BIO, decltype(&BIO_free)>(
+            BIO_new(opt.record_at_a_time ? BIO_s_mem() : input_method()), BIO_free);
+        auto wbio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(output_method()), BIO_free);
         if (!ssl || !rbio || !wbio) throw NetError(NetError::Kind::Protocol, "tls: cannot allocate client");
         ssl_ = ssl.get();
         rbio_ = rbio.get();
         wbio_ = wbio.get();
+        BIO_set_data(wbio_, &out_);
+        BIO_set_init(wbio_, 1);
+        if (!opt.record_at_a_time) {
+            BIO_set_data(rbio_, this);
+            BIO_set_init(rbio_, 1);
+            SSL_set_read_ahead(ssl_, 1);
+            SSL_set_default_read_buffer_len(ssl_, 64 * 1024);
+        }
         SSL_set_bio(ssl_, rbio.release(), wbio.release());
         SSL_set_connect_state(ssl_);
         ech_ = !opt.ech_config_list.empty();
@@ -286,6 +300,7 @@ public:
     }
 
     void handshake(Deadline dl) {
+        deadline_ = dl;
         for (;;) {
             ERR_clear_error();
             int r = SSL_do_handshake(ssl_);
@@ -316,6 +331,7 @@ public:
     }
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
+        deadline_ = dl;
         for (;;) {
             int r = SSL_read(ssl_, buf, static_cast<int>(std::min<std::size_t>(n, INT32_MAX)));
             if (r > 0) return static_cast<std::size_t>(r);
@@ -336,8 +352,9 @@ public:
 
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
         const char* p = static_cast<const char*>(buf);
+        deadline_ = dl;
         while (n > 0) {
-            int r = SSL_write(ssl_, p, static_cast<int>(std::min<std::size_t>(n, 1 << 20)));
+            int r = SSL_write(ssl_, p, static_cast<int>(std::min<std::size_t>(n, 32 * 1024)));
             if (r > 0) {
                 p += r;
                 n -= static_cast<std::size_t>(r);
@@ -434,10 +451,33 @@ private:
         ERR_clear_error();
     }
     void flush(Deadline dl) {
-        char buf[16384];
-        int n;
-        while ((n = BIO_read(wbio_, buf, sizeof buf)) > 0) inner_->write_all(buf, static_cast<std::size_t>(n), dl);
+        if (out_.empty()) return;
+        inner_->write_all(out_.data(), out_.size(), dl);
+        out_.clear();
     }
+
+    // Output BIO: collects ciphertext until flush(). A memory BIO would clear
+    // its storage before every record and again after every flush.
+    static BIO_METHOD* output_method() {
+        static BIO_METHOD* const method = [] {
+            BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "miaospeed output");
+            if (!m) throw std::bad_alloc();
+            BIO_meth_set_write_ex(m, [](BIO* b, const char* p, std::size_t n, std::size_t* put) -> int {
+                *put = 0;
+                try {
+                    static_cast<core::RawBuffer*>(BIO_get_data(b))->append(p, n);
+                } catch (const std::bad_alloc&) {
+                    return 0;
+                }
+                *put = n;
+                return 1;
+            });
+            BIO_meth_set_ctrl(m, [](BIO*, int cmd, long, void*) -> long { return cmd == BIO_CTRL_FLUSH; });
+            return m;
+        }();
+        return method;
+    }
+
     bool fill(Deadline dl) {
         char buf[16384];
         if (record_mode_) {
@@ -457,14 +497,139 @@ private:
             pending_.erase(0, len);
             return true;
         }
-        std::size_t got = inner_->read_some(buf, sizeof buf, dl);
-        if (got == 0) return false;
-        BIO_write(rbio_, buf, static_cast<int>(got));
+        // The input BIO already did the I/O; report how it ended.
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
+        if (eof_) return false;
+        if (!std::exchange(outside_, false)) return true;
+        const std::size_t got = inner_->read_some(buf, sizeof buf, dl);
+        if (got == 0) {
+            eof_ = true;
+            return false;
+        }
+        tail_.append(buf, got);
         return true;
+    }
+
+    // Input BIO: ciphertext goes from the socket straight into OpenSSL's
+    // read-ahead buffer. Exceptions never cross the C frames; they are kept
+    // for fill() to rethrow.
+    static BIO_METHOD* input_method() {
+        static BIO_METHOD* const method = [] {
+            BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "miaospeed input");
+            if (!m) throw std::bad_alloc();
+            BIO_meth_set_read_ex(m, [](BIO* b, char* out, std::size_t n, std::size_t* got) -> int {
+                auto* self = static_cast<TlsStream*>(BIO_get_data(b));
+                BIO_clear_retry_flags(b);
+                *got = 0;
+                try {
+                    *got = self->pull(out, n);
+                } catch (...) {
+                    self->error_ = std::current_exception();
+                }
+                if (*got > 0) return 1;
+                BIO_set_retry_read(b);
+                return 0;
+            });
+            BIO_meth_set_ctrl(m, [](BIO*, int cmd, long, void*) -> long { return cmd == BIO_CTRL_FLUSH; });
+            return m;
+        }();
+        return method;
+    }
+
+    // Hands OpenSSL whole records only. Otherwise it would fetch the rest of
+    // each split record with a read of its own.
+    std::size_t pull(char* out, std::size_t n) {
+        constexpr std::size_t max_record = 5 + 16384 + 2048;
+        if (n == 0) return 0;
+        if (header_ || n < max_record) {
+            // Inside a record, or too little room for one: pass bytes through
+            // up to the next boundary.
+            n = std::min(n, header_ < 5 ? 5 - header_ : body_);
+            std::size_t k = std::min(n, tail_.size());
+            if (k) {
+                std::memcpy(out, tail_.data(), k);
+                tail_.erase(0, k);
+            } else {
+                k = receive(out, n);
+            }
+            track(out, k);
+            return k;
+        }
+        std::size_t have = std::min(n, tail_.size());
+        std::memcpy(out, tail_.data(), have);
+        tail_.erase(0, have);
+        for (;;) {
+            std::size_t whole = 0;
+            while (have - whole >= 5) {
+                const auto* h = reinterpret_cast<const unsigned char*>(out + whole);
+                const std::size_t len = 5 + ((std::size_t{h[3]} << 8) | h[4]);
+                if (len > max_record) {  // malformed: let OpenSSL reject it
+                    whole = have;
+                    break;
+                }
+                if (have - whole < len) break;
+                whole += len;
+            }
+            if (whole) {
+                tail_.insert(0, out + whole, have - whole);
+                return whole;
+            }
+            std::size_t got = 0;
+            try {
+                got = receive(out + have, n - have);
+            } catch (...) {
+                tail_.insert(0, out, have);
+                throw;
+            }
+            if (got == 0) {
+                tail_.insert(0, out, have);
+                return 0;
+            }
+            have += got;
+        }
+    }
+
+    std::size_t receive(char* out, std::size_t n) {
+        if (eof_) return 0;
+        if (ReadCooperation::active()) {
+            // The callback may write to this very connection, which must not
+            // happen inside SSL_read; fill() reads after it has returned.
+            outside_ = true;
+            return 0;
+        }
+        flush(deadline_);
+        const std::size_t got = inner_->read_some(out, n, deadline_);
+        eof_ = got == 0;
+        return got;
+    }
+
+    // Follows the record framing of bytes passed through piecemeal.
+    void track(const char* p, std::size_t n) {
+        while (n > 0) {
+            if (header_ < 5) {
+                body_ = ((body_ << 8) | static_cast<unsigned char>(*p++)) & 0xFFFF;
+                ++header_;
+                --n;
+            } else {
+                const auto k = std::min(n, body_);
+                body_ -= k;
+                p += k;
+                n -= k;
+            }
+            if (header_ == 5 && body_ == 0) header_ = 0;
+        }
     }
 
     StreamPtr inner_;
     SSL* ssl_ = nullptr;
+    core::RawBuffer out_;  // ciphertext waiting for flush()
+    Deadline deadline_{};
+    std::exception_ptr error_;
+    bool eof_ = false;
+    bool outside_ = false;       // fill() has to read into tail_
+    std::string tail_;           // ciphertext not yet given to OpenSSL
+    std::size_t header_ = 0;     // bytes of the current record header passed on
+    std::size_t body_ = 0;       // its length, then what is left of it
     BIO* rbio_ = nullptr;
     BIO* wbio_ = nullptr;
     bool record_mode_ = false;

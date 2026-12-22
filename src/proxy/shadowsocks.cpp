@@ -6,6 +6,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "core/raw_buffer.hpp"
 #include "proxy/crypto.hpp"
 #include "proxy/encoding.hpp"
 #include "proxy/minitls.hpp"
@@ -147,25 +148,28 @@ public:
 
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
         const char* p = static_cast<const char*>(buf);
-        std::string out;
+        auto& out = wire_;
+        out.clear();
         if (!enc_) {
             if (m_.kind == Kind::Aead2022) {
-                std::size_t used = request_2022(out, p, n);
+                std::string request;
+                std::size_t used = request_2022(request, p, n);
+                out.append(request.data(), request.size());
                 p += used;
                 n -= used;
             } else {
                 std::string salt = crypto::random_bytes(m_.salt_len);
-                enc_ = crypto::make_aead(m_.aead, legacy_subkey(m_.key, salt));
+                enc_ = crypto::make_record_aead(m_.aead, legacy_subkey(m_.key, salt));
                 enc_nonce_.assign(enc_->nonce_size(), '\0');
-                out = salt;
+                out.append(salt.data(), salt.size());
                 std::string first = header_;
                 first.append(p, n);
-                chunks(out, first.data(), first.size());
+                chunks(out, first.data(), first.size(), dl);
                 n = 0;
             }
         }
-        if (n > 0) chunks(out, p, n);
-        inner_->write_all(out, dl);
+        if (n > 0) chunks(out, p, n, dl);
+        if (!out.empty()) inner_->write_all(out.data(), out.size(), dl);
     }
 
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
@@ -177,14 +181,20 @@ public:
                 if (!read_response(dl)) return 0;
                 if (pos_ < plain_.size()) break;
             }
-            std::string lenc(2 + 16, '\0');
-            if (!read_full(lenc.data(), lenc.size(), dl)) return 0;
+            const auto lenc = record(18, dl);
+            if (lenc.empty()) return 0;
             std::string lp;
             if (!open(lenc, lp)) fail("shadowsocks: decrypt failed");
             std::size_t clen = be16(lp.data());
             if (m_.kind != Kind::Aead2022) clen &= 0x3FFF;
-            std::string payload(clen + 16, '\0');
-            if (!read_full(payload.data(), payload.size(), dl)) fail("shadowsocks: unexpected EOF");
+            const auto payload = record(clen + 16, dl);
+            if (payload.empty()) fail("shadowsocks: unexpected EOF");
+            if (clen > 0 && clen <= n) {  // fits: decrypt in place for the caller
+                const bool ok = dec_->open_to(static_cast<char*>(buf), dec_nonce_, payload);
+                increment_le(dec_nonce_);
+                if (!ok) fail("shadowsocks: decrypt failed");
+                return clen;
+            }
             if (!open(payload, plain_)) fail("shadowsocks: decrypt failed");
         }
         std::size_t k = std::min(n, plain_.size() - pos_);
@@ -205,19 +215,27 @@ private:
         increment_le(enc_nonce_);
         return c;
     }
-    bool open(const std::string& c, std::string& out) {
+    bool open(std::string_view c, std::string& out) {
         bool ok = dec_->open(dec_nonce_, c, out);
+        if (!ok) out.clear();
         increment_le(dec_nonce_);
         return ok;
     }
 
-    void chunks(std::string& out, const char* p, std::size_t n) {
+    void chunks(core::RawBuffer& out, const char* p, std::size_t n, Deadline dl) {
         while (n > 0) {
             std::size_t k = std::min(n, max_chunk());
-            std::string lb;
-            put_be16(lb, static_cast<std::uint16_t>(k));
-            out += seal(lb);
-            out += seal(std::string_view(p, k));
+            if (out.size() >= 64 * 1024) {
+                inner_->write_all(out.data(), out.size(), dl);
+                out.clear();
+            }
+            const std::size_t tag = enc_->overhead();
+            char* record = out.extend(2 + tag + k + tag);
+            const char lb[2] = {static_cast<char>(k >> 8), static_cast<char>(k)};
+            enc_->seal_to(record, enc_nonce_, std::string_view(lb, 2));
+            increment_le(enc_nonce_);
+            enc_->seal_to(record + 2 + tag, enc_nonce_, std::string_view(p, k));
+            increment_le(enc_nonce_);
             p += k;
             n -= k;
         }
@@ -225,7 +243,7 @@ private:
 
     std::size_t request_2022(std::string& out, const char* p, std::size_t n) {
         request_salt_ = crypto::random_bytes(m_.salt_len);
-        enc_ = crypto::make_aead(m_.aead, session_key_2022(m_.psk.back(), request_salt_, m_.key_len));
+        enc_ = crypto::make_record_aead(m_.aead, session_key_2022(m_.psk.back(), request_salt_, m_.key_len));
         enc_nonce_.assign(enc_->nonce_size(), '\0');
         out = request_salt_;
         out += identity_headers(m_, request_salt_);
@@ -251,7 +269,7 @@ private:
         std::string salt(m_.salt_len, '\0');
         if (!read_full(salt.data(), salt.size(), dl)) return false;
         if (m_.kind == Kind::Aead2022) {
-            dec_ = crypto::make_aead(m_.aead, session_key_2022(m_.psk.back(), salt, m_.key_len));
+            dec_ = crypto::make_record_aead(m_.aead, session_key_2022(m_.psk.back(), salt, m_.key_len));
             dec_nonce_.assign(dec_->nonce_size(), '\0');
             std::string fixed(1 + 8 + m_.salt_len + 2 + 16, '\0');
             if (!read_full(fixed.data(), fixed.size(), dl)) fail("shadowsocks: unexpected EOF");
@@ -266,22 +284,40 @@ private:
             if (!read_full(first.data(), first.size(), dl)) fail("shadowsocks: unexpected EOF");
             if (!open(first, plain_)) fail("shadowsocks: decrypt failed");
         } else {
-            dec_ = crypto::make_aead(m_.aead, legacy_subkey(m_.key, salt));
+            dec_ = crypto::make_record_aead(m_.aead, legacy_subkey(m_.key, salt));
             dec_nonce_.assign(dec_->nonce_size(), '\0');
         }
         return true;
     }
 
-    bool read_full(char* p, std::size_t n, Deadline dl) {
-        std::size_t total = 0;
-        while (total < n) {
-            std::size_t got = inner_->read_some(p + total, n - total, dl);
-            if (got == 0) {
-                if (total == 0) return false;
+    // Views are consumed synchronously, before the next refill. Compact
+    // only when a record actually straddles the end of the buffer.
+    std::string_view record(std::size_t n, Deadline dl) {
+        constexpr std::size_t capacity = 128 * 1024;
+        if (n > capacity) fail("shadowsocks: oversized record");
+        if (!input_) input_ = std::make_unique_for_overwrite<char[]>(capacity);
+        if (begin_ == end_) begin_ = end_ = 0;
+        if (capacity - begin_ < n) {
+            std::memmove(input_.get(), input_.get() + begin_, end_ - begin_);
+            end_ -= begin_;
+            begin_ = 0;
+        }
+        while (end_ - begin_ < n) {
+            const auto got = inner_->read_some(input_.get() + end_, capacity - end_, dl);
+            if (!got) {
+                if (end_ == begin_) return {};
                 fail("shadowsocks: unexpected EOF");
             }
-            total += got;
+            end_ += got;
         }
+        const char* first = input_.get() + begin_;
+        begin_ += n;
+        return {first, n};
+    }
+    bool read_full(char* p, std::size_t n, Deadline dl) {
+        auto data = record(n, dl);
+        if (data.size() != n) return false;
+        if (n) std::memcpy(p, data.data(), n);
         return true;
     }
 
@@ -291,6 +327,9 @@ private:
     crypto::AeadPtr enc_, dec_;
     std::string enc_nonce_, dec_nonce_, request_salt_;
     std::string plain_;
+    core::RawBuffer wire_;
+    std::unique_ptr<char[]> input_;
+    std::size_t begin_ = 0, end_ = 0;
     std::size_t pos_ = 0;
 };
 

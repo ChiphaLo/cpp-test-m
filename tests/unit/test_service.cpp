@@ -12,6 +12,7 @@
 #include "core/flags.hpp"
 #include "core/json.hpp"
 #include "core/tar.hpp"
+#include "core/task_stop.hpp"
 #include "service/ipfilter.hpp"
 #include "service/reverse.hpp"
 #include "service/taskpoll.hpp"
@@ -144,6 +145,107 @@ struct Recorder : service::PollItem {
     }
 };
 }  // namespace
+
+TEST(TaskPoll, SharedQueueBudgetRejectsAndRecovers) {
+    auto budget = std::make_shared<service::QueueBudget>(1);
+    service::Controller a("a", 1, 0ms, 20ms, budget);
+    service::Controller b("b", 1, 0ms, 20ms, budget);
+    auto x = std::make_shared<Recorder>("x", 5);
+    auto y = std::make_shared<Recorder>("y", 1);
+    ASSERT_TRUE(a.push(x));
+    EXPECT_FALSE(b.push(y));
+    EXPECT_EQ(b.awaiting_count(), 0);
+    a.remove("x", service::ExitCode::Interrupt);
+    ASSERT_TRUE(b.push(y));
+    b.start();
+    EXPECT_TRUE(y->wait_exit(2s));
+    EXPECT_EQ(budget->used.load(), 0u);
+    b.stop();
+    EXPECT_FALSE(b.push(x));
+}
+
+TEST(TaskPoll, InterruptFullyDispatchedBatch) {
+    struct Waiting final : Recorder {
+        Waiting() : Recorder("running", 1) {}
+        std::atomic<bool> entered{false}, cancelled{false};
+        void yield(int, service::Controller&) override {
+            entered = true;
+            core::task_sleep(3s);
+            cancelled = core::cancelled();
+        }
+    };
+    service::Controller c("test", 1, 0ms, 20ms);
+    auto job = std::make_shared<Waiting>();
+    c.start();
+    ASSERT_TRUE(c.push(job));
+    for (int i = 0; !job->entered && i < 200; ++i) std::this_thread::sleep_for(5ms);
+    ASSERT_TRUE(job->entered);
+    EXPECT_EQ(c.awaiting_count(), 0);
+    c.remove(job->id(), service::ExitCode::Interrupt);
+    auto next = std::make_shared<Recorder>("next", 1);
+    ASSERT_TRUE(c.push(next));
+    EXPECT_TRUE(next->wait_exit(1s));
+    EXPECT_TRUE(job->cancelled);
+    c.stop();
+    EXPECT_EQ(job->exits, std::vector<service::ExitCode>{service::ExitCode::Interrupt});
+}
+
+TEST(TaskPoll, PartialBatchRemovedDuringPauseReleasesOwner) {
+    auto budget = std::make_shared<service::QueueBudget>(1);
+    service::Controller c("paused", 1, 2s, 10ms, budget);
+    auto item = std::make_shared<Recorder>("partial", 2);
+    std::weak_ptr<Recorder> ref = item;
+    ASSERT_TRUE(c.push(item, 123));
+    c.start();
+    for (int i = 0; i < 100 && c.awaiting_count() == 2; ++i) std::this_thread::sleep_for(5ms);
+    ASSERT_EQ(c.awaiting_count(), 1);
+    std::this_thread::sleep_for(50ms);
+    c.remove("partial", service::ExitCode::Interrupt);
+    item.reset();
+    for (int i = 0; i < 100 && !ref.expired(); ++i) std::this_thread::sleep_for(5ms);
+    EXPECT_TRUE(ref.expired());
+    std::lock_guard lock(budget->resources);
+    EXPECT_EQ(budget->bytes, 0u);
+    EXPECT_EQ(budget->nodes, 0u);
+}
+
+TEST(TaskPoll, StopNotifiesQueuedItemsAndRefundsResources) {
+    auto budget = std::make_shared<service::QueueBudget>(10);
+    service::Controller c("queued", 1, 0ms, 20ms, budget);
+    auto a = std::make_shared<Recorder>("a", 1);
+    auto b = std::make_shared<Recorder>("b", 1);
+    ASSERT_TRUE(c.push(a, service::QueueBudget::max_bytes));
+    EXPECT_FALSE(c.push(b, 1));
+    EXPECT_EQ(budget->used.load(), 1u);
+    c.stop();
+    c.stop();
+    EXPECT_EQ(a->exits, std::vector<service::ExitCode>{service::ExitCode::Interrupt});
+    EXPECT_EQ(budget->used.load(), 0u);
+    EXPECT_EQ(budget->bytes, 0u);
+}
+
+TEST(TaskPoll, CompletionCountsAgainstWorkerLimit) {
+    struct Slow : Recorder {
+        std::atomic<int>& depth;
+        std::atomic<bool>& overlap;
+        Slow(int n, std::atomic<int>& d, std::atomic<bool>& o)
+            : Recorder(std::to_string(n), 1), depth(d), overlap(o) {}
+        void on_exit(service::ExitCode code) override {
+            if (++depth > 1) overlap = true;
+            std::this_thread::sleep_for(25ms);
+            --depth;
+            Recorder::on_exit(code);
+        }
+    };
+    std::atomic<int> depth{0};
+    std::atomic<bool> overlap{false};
+    service::Controller c("serial", 1, 0ms, 10ms);
+    for (int i = 0; i < 6; ++i) ASSERT_TRUE(c.push(std::make_shared<Slow>(i, depth, overlap)));
+    c.start();
+    std::this_thread::sleep_for(45ms);
+    c.stop();
+    EXPECT_FALSE(overlap);
+}
 
 TEST(TaskPoll, RunsEveryIndexOnceAndExitsOnce) {
     service::Controller c("test", 4, 0ms, 20ms);

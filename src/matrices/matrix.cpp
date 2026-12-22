@@ -314,6 +314,7 @@ bool valid_type(const std::string& t) {
 
 bool exec_extra_matrix_extract(const std::string& script, MatrixEntry& out) {
     engine::Vm vm;
+    vm.set_timeout(std::chrono::seconds(5));
     vm.run(std::string(resources::predefined_js) + script);
     auto text = vm.stringify(vm.get("MS_MATRIX_ENTRY"));
     if (!text) return false;

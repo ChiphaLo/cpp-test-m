@@ -1,3 +1,4 @@
+#include "core/task_stop.hpp"
 #include "net/stream.hpp"
 
 #include <ifaddrs.h>
@@ -29,6 +30,7 @@ ReadCooperation::ReadCooperation(std::function<void()> callback)
     read_cooperation = callback_ ? &callback_ : nullptr;
 }
 ReadCooperation::~ReadCooperation() { read_cooperation = previous_; }
+bool ReadCooperation::active() { return read_cooperation != nullptr; }
 
 void Stream::read_exact(void* buf, std::size_t n, Deadline dl) {
     auto* p = static_cast<char*>(buf);
@@ -70,8 +72,16 @@ namespace {
 template <class Cancel>
 bool run_until(asio::io_context& ioc, Deadline dl, Cancel&& cancel) {
     ioc.restart();
-    ioc.run_until(dl);
-    if (ioc.stopped()) return true;
+    if (core::task_token.stop_possible()) {
+        // Cancel on the socket owner thread, then drain outstanding handlers.
+        while (!core::cancelled() && Clock::now() < dl) {
+            ioc.run_until(std::min(dl, Clock::now() + std::chrono::milliseconds(25)));
+            if (ioc.stopped()) return true;
+        }
+    } else {
+        ioc.run_until(dl);
+        if (ioc.stopped()) return true;
+    }
     cancel();
     ioc.restart();
     ioc.run();
@@ -115,9 +125,15 @@ std::optional<asio::ip::address> interface_address(const std::string& name, bool
 
 class TcpStream final : public Stream {
 public:
-    TcpStream() : sock_(ioc_) {}
+    TcpStream() : wake_fd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
+        if (wake_fd_ < 0) throw NetError(NetError::Kind::Other, "tcp: cannot create a wake descriptor");
+    }
 
     void connect(const std::string& host, std::uint16_t port, Deadline dl, const DialOptions& opt) {
+        // Asio resolves and connects; the connected socket is then driven
+        // directly, without a reactor behind every read and write.
+        asio::io_context ioc_{1};
+        tcp::socket sock_(ioc_);
         error_code ec;
         std::vector<tcp::endpoint> eps;
         auto literal = asio::ip::make_address(host, ec);
@@ -162,6 +178,9 @@ public:
             if (!cec) {
                 sock_.set_option(tcp::no_delay(true), ec);
                 remote_ = ep.address().to_string() + ":" + std::to_string(ep.port());
+                const int fd = sock_.release(ec);
+                if (ec) throw NetError(kind_of(ec), "dial tcp " + ep.address().to_string() + ": " + ec.message());
+                fd_ = fd;
                 return;
             }
             last = cec;
@@ -172,78 +191,152 @@ public:
     std::size_t read_some(void* buf, std::size_t n, Deadline dl) override {
         if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "read: interrupted");
         if (const auto* cooperate = read_cooperation) {
-            // No Asio operation is outstanding during callback, so the
-            // same owner may write, including through TLS and framed layers.
+            // No read is outstanding during the callback, so the same owner
+            // may write, including through TLS and framed layers.
+            coalesce(false);
             for (;;) {
                 {
                     ReadCooperation disable({});
                     (*cooperate)();
                 }
+                if (core::cancelled()) throw NetError(NetError::Kind::Timeout, "task cancelled");
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dl - Clock::now()).count();
                 if (ms <= 0) throw NetError(NetError::Kind::Timeout, "read: i/o timeout");
-                pollfd p{sock_.native_handle(), POLLIN, 0};
+                pollfd p{fd_, POLLIN, 0};
                 const int ready = ::poll(&p, 1, static_cast<int>(std::min<std::int64_t>(ms, 10)));
                 if (ready > 0) break;
                 if (ready < 0 && errno != EINTR) throw NetError(NetError::Kind::Other, "read: poll failed");
             }
         }
-        error_code rec = asio::error::would_block;
-        std::size_t got = 0;
-        sock_.async_read_some(asio::buffer(buf, n), [&](const error_code& e, std::size_t k) {
-            rec = e;
-            got = k;
-        });
-        error_code ig;
-        reading_ = true;
-        const bool done = run_until(ioc_, dl, [&] { sock_.cancel(ig); });
-        reading_ = false;
-        if (!done) {
-            if (got > 0) return got;
-            throw NetError(NetError::Kind::Timeout, "read: i/o timeout");
+        if (n == 0) return 0;
+        bool stalled = false;  // the last wait ended before a full batch
+        for (;;) {
+            const auto got = ::recv(fd_, buf, n, MSG_DONTWAIT);
+            if (got >= 0) {
+                const auto size = static_cast<std::size_t>(got);
+                if (!bulk_) measure(size);
+                else if (stalled && size < std::min(n, kBulkRead)) leave_bulk();
+                return size;
+            }
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) fail_errno("read: ");
+            if (stalled) leave_bulk();
+            coalesce(bulk_);
+            stalled = !wait(POLLIN, dl, bulk_);
+            if (interrupted_.exchange(false)) throw NetError(NetError::Kind::Timeout, "read: interrupted");
         }
-        if (rec == asio::error::operation_aborted && !got && interrupted_.exchange(false))
-            throw NetError(NetError::Kind::Timeout, "read: interrupted");
-        if (rec == asio::error::eof) return got;
-        if (rec) throw NetError(kind_of(rec), "read: " + rec.message());
-        return got;
     }
 
     void write_all(const void* buf, std::size_t n, Deadline dl) override {
-        error_code wec = asio::error::would_block;
-        asio::async_write(sock_, asio::buffer(buf, n), [&](const error_code& e, std::size_t) { wec = e; });
-        error_code ig;
-        if (!run_until(ioc_, dl, [&] { sock_.cancel(ig); }))
-            throw NetError(NetError::Kind::Timeout, "write: i/o timeout");
-        if (wec) throw NetError(kind_of(wec), "write: " + wec.message());
+        const auto* p = static_cast<const char*>(buf);
+        while (n > 0) {
+            const auto sent = ::send(fd_, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (sent >= 0) {
+                p += sent;
+                n -= static_cast<std::size_t>(sent);
+                if (n == 0) break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                fail_errno("write: ");
+            }
+            wait(POLLOUT, dl, false);
+        }
     }
 
     void close() override {
-        error_code ec;
-        sock_.shutdown(tcp::socket::shutdown_both, ec);
-        sock_.close(ec);
+        const int fd = fd_.exchange(-1);
+        if (fd < 0) return;
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
     }
 
     std::string remote_address() const override { return remote_; }
     bool cooperative_reads() const override { return true; }
 
-    // The handler runs on the thread that runs ioc_, so it sees reading_ as
-    // that thread left it; a write in progress is never cancelled.
     void interrupt() override {
         interrupted_ = true;
-        asio::post(ioc_, [this] {
-            error_code ig;
-            if (reading_) sock_.cancel(ig);
-        });
+        const std::uint64_t one = 1;
+        [[maybe_unused]] const auto ig = ::write(wake_fd_, &one, sizeof one);
     }
 
-    ~TcpStream() override { close(); }
+    ~TcpStream() override {
+        close();
+        ::close(wake_fd_);
+    }
 
 private:
-    asio::io_context ioc_{1};
-    tcp::socket sock_;
+    // Bulk input is woken per batch rather than per segment, which spares a
+    // wakeup and an ACK for each one. The delay is bounded by kBulkWait. A
+    // connection enters this mode once kBulkStart arrives at a rate of at least
+    // kBulkRead per kBulkWait, and leaves it when a whole wait brings less.
+    // The size of single reads says nothing: some peers write short segments.
+    static constexpr std::size_t kBulkRead = 16 * 1024;
+    static constexpr std::size_t kBulkStart = 1024 * 1024;
+    static constexpr int kBulkBatch = 512 * 1024;
+    static constexpr std::chrono::milliseconds kBulkWait{1};
+
+    [[noreturn]] static void fail_errno(const char* what) {
+        const error_code e(errno, asio::error::get_system_category());
+        throw NetError(kind_of(e), what + e.message());
+    }
+
+    void measure(std::size_t got) {
+        window_ += got;
+        if (window_ < kBulkStart) return;
+        const auto now = Clock::now();
+        bulk_ = now - window_start_ <= kBulkWait * (kBulkStart / kBulkRead);
+        window_ = 0;
+        window_start_ = now;
+    }
+
+    void leave_bulk() {
+        bulk_ = false;
+        window_ = 0;
+        window_start_ = Clock::now();
+    }
+
+    void coalesce(bool on) {
+        if (on == coalescing_) return;
+        const int bytes = on ? kBulkBatch : 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_RCVLOWAT, &bytes, sizeof bytes) == 0) coalescing_ = on;
+        else leave_bulk();
+    }
+
+    // Returns when the socket or interrupt() is ready, or false after
+    // kBulkWait in brief mode. Throws at the deadline or on cancellation.
+    bool wait(short events, Deadline dl, bool brief) {
+        const bool reading = events == POLLIN;
+        for (;;) {
+            const auto now = Clock::now();
+            if (core::cancelled() || now >= dl)
+                throw NetError(NetError::Kind::Timeout, reading ? "read: i/o timeout" : "write: i/o timeout");
+            auto until = core::task_token.stop_possible() ? std::min(dl, now + std::chrono::milliseconds(25)) : dl;
+            if (brief) until = std::min<Deadline>(until, now + kBulkWait);
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count();
+            const timespec ts{static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+            pollfd fds[2] = {{fd_, events, 0}, {wake_fd_, POLLIN, 0}};
+            const int r = ::ppoll(fds, reading ? 2 : 1, &ts, nullptr);
+            if (r < 0 && errno != EINTR) fail_errno(reading ? "read: " : "write: ");
+            if (r > 0) {
+                if (reading && (fds[1].revents & POLLIN)) {
+                    std::uint64_t v;
+                    [[maybe_unused]] const auto ig = ::read(wake_fd_, &v, sizeof v);
+                }
+                return true;
+            }
+            if (r == 0 && brief) return false;
+        }
+    }
+
+    std::atomic<int> fd_{-1};
+    const int wake_fd_;
     std::string remote_;
     std::atomic<bool> interrupted_{false};
-    bool reading_ = false;
+    bool bulk_ = false;
+    std::size_t window_ = 0;  // bytes read since window_start_, outside bulk mode
+    Deadline window_start_ = Clock::now();
+    bool coalescing_ = false;
 };
 
 class UdpConn final : public PacketConn {
@@ -311,7 +404,9 @@ public:
             if (read_now(buf, n, got, from)) return got;
             const auto now = Clock::now();
             if (now >= dl) throw NetError(NetError::Kind::Timeout, "udp read: i/o timeout");
-            const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(dl - now);
+            if (core::cancelled()) throw NetError(NetError::Kind::Timeout, "task cancelled");
+            auto until = core::task_token.stop_possible() ? std::min(dl, now + std::chrono::milliseconds(25)) : dl;
+            const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(until - now);
             timespec ts{static_cast<time_t>(wait.count() / 1000000000), static_cast<long>(wait.count() % 1000000000)};
             pollfd fds[2] = {{sock_.native_handle(), POLLIN, 0}, {wake_fd_, POLLIN, 0}};
             const int r = ::ppoll(fds, wake_fd_ >= 0 ? 2 : 1, &ts, nullptr);

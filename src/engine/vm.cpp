@@ -7,6 +7,7 @@
 #include <map>
 
 #include "core/log.hpp"
+#include "core/task_stop.hpp"
 #include "resources/embedded.hpp"
 #include "vendors/request.hpp"
 
@@ -152,7 +153,7 @@ Vm::State* state_of(JSContext* ctx) { return static_cast<Vm::State*>(JS_GetConte
 
 int interrupt_handler(JSRuntime*, void* opaque) {
     auto* st = static_cast<Vm::State*>(opaque);
-    return (st->timed && net::Clock::now() >= st->deadline) ? 1 : 0;
+    return core::cancelled() || (st->timed && net::Clock::now() >= st->deadline);
 }
 
 // print / debug: fmt.Sprintf(prefix + " %v"*n, args...)

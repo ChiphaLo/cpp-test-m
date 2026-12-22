@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
-#include <set>
+#include <utility>
 #include <thread>
 
 #include "core/challenge.hpp"
 #include "core/config.hpp"
 #include "core/json.hpp"
 #include "core/log.hpp"
+#include "core/task_stop.hpp"
 #include "core/uuid.hpp"
 #include "macros/macro.hpp"
 #include "matrices/matrix.hpp"
@@ -48,10 +49,11 @@ void start_task_server() {
     std::lock_guard lk(g_polls_mu);
     if (g_polls.speed) return;
     const auto& cfg = core::gcfg();
+    auto budget = std::make_shared<QueueBudget>(cfg.TaskLimit);
     g_polls.speed = std::make_shared<Controller>("SpeedPoll", 1, std::chrono::seconds(cfg.PauseSecond),
-                                                 std::chrono::milliseconds(200));
+                                                 std::chrono::milliseconds(200), budget);
     g_polls.conn = std::make_shared<Controller>("ConnPoll", cfg.ConnTaskTreading, std::chrono::milliseconds(0),
-                                                std::chrono::milliseconds(200));
+                                                std::chrono::milliseconds(200), budget);
     g_polls.speed->start();
     g_polls.conn->start();
 }
@@ -115,7 +117,7 @@ void TestingPollItem::yield(int index, Controller& controller) {
         results_.push_back(result);
     }
     std::lock_guard lk(process_mu_);
-    if (on_process_) on_process_(*this, index, result);
+    if (!core::cancelled() && on_process_) on_process_(*this, index, result);
 }
 
 void TestingPollItem::run_node(int index, protocol::EntrySlot& result) {
@@ -137,9 +139,24 @@ void TestingPollItem::run_node(int index, protocol::EntrySlot& result) {
         post = macros_;
     }
     auto run_all = [&](const std::vector<std::string>& list) {
-        std::vector<std::thread> threads;
+        if (core::cancelled()) return;
+        // A single macro already runs on the controller worker. Avoid
+        // creating another thread just to block this worker in join().
+        if (list.size() == 1) {
+            auto m = macros::find(list.front());
+            try {
+                m->run(vendor, req);
+            } catch (const std::exception& e) {
+                log::error("Macro {} error, {}", list.front(), e.what());
+            }
+            done[list.front()] = std::move(m);
+            return;
+        }
+        std::vector<std::jthread> threads;
         for (const auto& name : list) {
-            threads.emplace_back([&, name] {
+            threads.emplace_back([&, name, token = core::task_token] {
+                core::TaskScope scope(token);
+                if (core::cancelled()) return;
                 auto m = macros::find(name);
                 try {
                     m->run(vendor, req);
@@ -155,6 +172,7 @@ void TestingPollItem::run_node(int index, protocol::EntrySlot& result) {
     const auto start = now_ms();
     run_all(pre);
     run_all(post);
+    if (core::cancelled()) return;
     result.InvokeDuration = now_ms() - start;
 
     auto macro_for = [&](const std::string& job) -> macros::MacroPtr {
@@ -194,27 +212,25 @@ void TestingPollItem::run_node(int index, protocol::EntrySlot& result) {
 
 // --------------------------------------------------------------- session --
 
-WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
-    // The poll chosen for the latest request; like upstream, every batch of
-    // this connection is cancelled on that poll when the connection ends.
+WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote, bool inbound) {
+    // One socket may submit to both queues. Register before push so even
+    // a fast completion cannot leave a stale entry on a long-lived socket.
     struct Shared {
         std::mutex mu;
-        std::shared_ptr<Controller> poll;
-        std::set<std::string> batches;
+        std::map<std::string, std::weak_ptr<Controller>> batches;
     };
     auto shared = std::make_shared<Shared>();
 
     auto write = [conn](const protocol::SlaveResponse& r) { conn->write_text(protocol::response_to_wire(r)); };
     auto cancel = [&] {
-        std::shared_ptr<Controller> poll;
-        std::vector<std::string> ids;
+        decltype(shared->batches) pending;
         {
             std::lock_guard lk(shared->mu);
-            poll = shared->poll;
-            ids.assign(shared->batches.begin(), shared->batches.end());
+            pending.swap(shared->batches);
         }
-        if (poll)
-            for (const auto& id : ids) poll->remove(id, ExitCode::Interrupt);
+        // remove() can call on_exit synchronously. Never hold mu here.
+        for (const auto& [id, owner] : pending)
+            if (auto poll = owner.lock()) poll->remove(id, ExitCode::Interrupt);
     };
     auto end_with = [&](const std::string& reason) {
         conn->close();
@@ -227,7 +243,10 @@ WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
 
     const auto& cfg = core::gcfg();
     for (;;) {
-        auto msg = conn->read();
+        // Do not let unauthenticated idle sockets hold all admission slots.
+        // Reverse pool connections, unlike inbound clients, wait for work.
+        auto msg = inbound ? conn->read(std::chrono::seconds(15)) : conn->read();
+        inbound = false;
         if (!msg) {
             WsEnd e = conn->end();
             if (e.error.find("EOF") == std::string::npos && e.error.find("reset by peer") == std::string::npos &&
@@ -261,6 +280,18 @@ WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
             return end_with("bot id is not in the whitelist");
         }
 
+        const auto& conf = sr->Configs;
+        if ((sr->Nodes && sr->Nodes->size() > 10000) ||
+            (conf.Scripts && conf.Scripts->size() > 256) ||
+            (sr->Options.Matrices && sr->Options.Matrices->size() > 256) ||
+            conf.DownloadThreading > 256 || conf.UploadThreading > 64 ||
+            conf.DownloadDuration > 120 || conf.UploadDuration > 120 || conf.PingAverageOver > 999) {
+            protocol::SlaveResponse r;
+            r.Error = "task exceeds backend resource limits";
+            write(r);
+            continue;
+        }
+
         std::map<std::string, protocol::MatrixEntry> extras;
         auto mtrx = matrices::find_batch_from_entry(
             sr->Options.Matrices ? *sr->Options.Matrices : std::vector<protocol::MatrixEntry>{},
@@ -268,6 +299,11 @@ WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
         auto macro_list = matrices::extract_macros(mtrx);
         auto has = [&](const char* m) { return std::find(macro_list.begin(), macro_list.end(), m) != macro_list.end(); };
 
+        TaskPolls polls;
+        {
+            std::lock_guard lk(g_polls_mu);
+            polls = g_polls;
+        }
         std::shared_ptr<Controller> poll;
         if (has(macros::kSpeed) || has(macros::kSleep)) {
             if (cfg.NoSpeedFlag) {
@@ -276,48 +312,60 @@ WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
                 write(r);
                 return end_with("speedtest is disabled on backend");
             }
-            poll = task_polls().speed;
+            poll = polls.speed;
         } else if (has(macros::kUploadSpeed) && cfg.EnableUploadSpeedFlag) {
-            poll = task_polls().speed;
+            poll = polls.speed;
         } else {
-            poll = task_polls().conn;
+            poll = polls.conn;
         }
         if (!poll) {
             log::error("MiaoServer Test | task server is not running");
             return end_with("task server is not running");
         }
-        {
-            std::lock_guard lk(shared->mu);
-            shared->poll = poll;
-        }
         log::logf("MiaoServer Test | Receive Task, name={} poll={}", sr->Basics.ID, poll->name());
 
         auto item = std::make_shared<TestingPollItem>(
             core::random_uuid(), sr->Basics.ID, sr, std::move(extras), std::move(macro_list),
-            [conn, shared](TestingPollItem& self, int idx, const protocol::EntrySlot& slot) {
-                std::shared_ptr<Controller> p;
-                {
-                    std::lock_guard lk(shared->mu);
-                    p = shared->poll;
-                }
+            [socket = std::weak_ptr<WsConn>(conn), owner = std::weak_ptr<Controller>(poll)](TestingPollItem& self, int idx,
+                                                           const protocol::EntrySlot& slot) {
+                auto socket_ref = socket.lock();
+                if (!socket_ref) return;
+                auto p = owner.lock();
                 protocol::SlaveResponse r;
                 r.ID = self.id();
                 r.MiaoSpeedVersion = MIAOSPEED_VERSION_STRING;
                 r.Progress = protocol::SlaveProgress{idx, slot, p ? p->awaiting_count() : 0};
-                conn->write_text(protocol::response_to_wire(r));
+                socket_ref->write_text(protocol::response_to_wire(r));
             },
-            [conn, shared, sr](TestingPollItem& self, ExitCode) {
+            [socket = std::weak_ptr<WsConn>(conn), shared, sr](TestingPollItem& self, ExitCode code) {
                 {
                     std::lock_guard lk(shared->mu);
                     shared->batches.erase(self.id());
                 }
+                if (code == ExitCode::Interrupt) return;
+                auto socket_ref = socket.lock();
+                if (!socket_ref) return;
                 protocol::SlaveResponse r;
                 r.ID = self.id();
                 r.MiaoSpeedVersion = MIAOSPEED_VERSION_STRING;
                 r.Result = protocol::SlaveTask{*sr, self.results()};
-                conn->write_text(protocol::response_to_wire(r));
+                socket_ref->write_text(protocol::response_to_wire(r));
             });
-        poll->push(item);
+        {
+            std::lock_guard lk(shared->mu);
+            shared->batches.emplace(item->id(), poll);
+        }
+        if (!poll->push(item, msg->size())) {
+            {
+                std::lock_guard lk(shared->mu);
+                shared->batches.erase(item->id());
+            }
+            protocol::SlaveResponse r;
+            r.ID = item->id();
+            r.Error = "task queue is full or stopped";
+            write(r);
+            continue;
+        }
 
         if (sr->Configs.ApiVersion >= 2) {
             protocol::SlaveResponse r;
@@ -327,8 +375,6 @@ WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote) {
             r.Progress->Queuing = poll->unsafe_awaiting_count();
             write(r);
         }
-        std::lock_guard lk(shared->mu);
-        shared->batches.insert(item->id());
     }
 }
 

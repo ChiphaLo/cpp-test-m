@@ -175,12 +175,15 @@ int run_server(const std::vector<std::string>& args) {
     fs.string_var(cfg.Token, "token", "", "specify the token used to sign request");
     fs.string_var(cfg.Binder, "bind", "", "bind a socket, can be format like 0.0.0.0:8080 or /tmp/unix_socket");
     fs.string_var(cfg.PprofBinder, "pprof", "", "accepted for compatibility; profiling is not available in the C++ build");
+    std::uint64_t max_connections = 32;
+    fs.uint_var(max_connections, "maxconnections", 32, "maximum concurrent inbound WebSockets including handshakes (0: unlimited)");
     fs.uint_var(cfg.ConnTaskTreading, "connthread", 64, "parallel threads when processing normal connectivity tasks");
     fs.uint_var(cfg.TaskLimit, "tasklimit", 1000, "limit of tasks in queue, default with 1000");
     fs.uint_var(cfg.SpeedLimit, "speedlimit", 0, "speed ratelimit (in Bytes per Second), default with no limits");
     fs.uint_var(cfg.PauseSecond, "pausesecond", 0, "pause such period after each speed job (seconds)");
     fs.bool_var(cfg.MiaoKoSignedTLS, "mtls", false, "enable embedded certs for TLS verification.");
     fs.bool_var(cfg.NoSpeedFlag, "nospeed", false, "decline all download speedtest requests");
+    fs.bool_var(cfg.UnpacedUpload, "unpaced-upload", false, "remove per-chunk pacing for upload measurements (requires -upload)");
     fs.bool_var(cfg.EnableUploadSpeedFlag, "upload", false, "enable all upload speedtest requests");
     fs.bool_var(cfg.EnableIPv6, "ipv6", false, "enable ipv6 support");
     fs.string_var(cfg.MaxmindDB, "mmdb", "",
@@ -305,7 +308,7 @@ int run_server(const std::vector<std::string>& args) {
         try {
             std::shared_ptr<boost::asio::ssl::context> tls;
             if (cfg.MiaoKoSignedTLS) tls = service::make_server_tls(tls_cfg);
-            server = std::make_unique<service::Server>(tls);
+            server = std::make_unique<service::Server>(tls, max_connections);
             server->start();
         } catch (const std::exception& e) {
             log::error("MiaoServer Launch | Cannot listen on socket {}, error={}", cfg.Binder, e.what());

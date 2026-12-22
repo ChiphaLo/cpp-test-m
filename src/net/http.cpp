@@ -334,7 +334,7 @@ void HttpConnection::write_chunk(const void* data, std::size_t n, Deadline dl) {
     auto r = std::to_chars(head, head + sizeof head, n, 16);
     std::string frame(head, r.ptr);
     frame += "\r\n";
-    frame.append(static_cast<const char*>(data), n);
+    if (n) frame.append(static_cast<const char*>(data), n);
     frame += "\r\n";
     if (n == 0) frame += "\r\n";
     s_->write_all(frame, dl);
@@ -411,6 +411,9 @@ bool HttpConnection::read_head(HttpResponse& resp, Deadline dl, bool head_reques
 
 std::size_t HttpConnection::read_body(void* out, std::size_t n, Deadline dl) {
     auto take = [&](std::size_t max) -> std::size_t {
+        // Headers may leave buffered body bytes. Once drained, read directly
+        // into the caller's buffer without crossing a framing boundary.
+        if (pos_ >= buf_.size() && n) return s_->read_some(out, std::min(max, n), dl);
         if (pos_ >= buf_.size() && !fill(dl)) return 0;
         std::size_t k = std::min({max, n, buf_.size() - pos_});
         std::memcpy(out, buf_.data() + pos_, k);

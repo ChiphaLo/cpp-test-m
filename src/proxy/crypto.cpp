@@ -431,11 +431,19 @@ private:
 
 class EvpAead final : public Aead {
 public:
-    EvpAead(const char* name, std::string_view key, bool ccm) : key_(key), ccm_(ccm) {
+    EvpAead(const char* name, std::string_view key, bool ccm, bool records = false) : key_(key), ccm_(ccm) {
+        if (records) {
+            record_.reset(EVP_CIPHER_CTX_new());
+            if (!record_) throw std::bad_alloc();
+        }
         cipher_ = EVP_CIPHER_fetch(nullptr, name, nullptr);
         if (!cipher_) throw std::runtime_error(std::string("cipher unavailable: ") + name);
     }
-    ~EvpAead() override { EVP_CIPHER_free(cipher_); }
+    ~EvpAead() override { record_.reset(); EVP_CIPHER_free(cipher_); }
+    void seal_to(char* out, std::string_view nonce, std::string_view pt) const override {
+        auto* dst = reinterpret_cast<unsigned char*>(out);
+        if (!run(true, nonce, pt, {}, dst, dst + pt.size())) throw std::runtime_error("aead seal failed");
+    }
     std::size_t nonce_size() const override { return 12; }
     Bytes seal(std::string_view nonce, std::string_view pt, std::string_view aad) const override {
         Bytes out(pt.size() + 16, '\0');
@@ -448,22 +456,45 @@ public:
         pt.assign(n, '\0');
         unsigned char tag[16];
         std::memcpy(tag, ct.data() + n, 16);
-        return run(false, nonce, ct.substr(0, n), aad, u8(pt), tag);
+        if (run(false, nonce, ct.substr(0, n), aad, u8(pt), tag)) return true;
+        pt.clear();
+        return false;
+    }
+    bool open_to(char* out, std::string_view nonce, std::string_view ct) const override {
+        if (ct.size() < 16) return false;
+        const std::size_t n = ct.size() - 16;
+        unsigned char tag[16];
+        std::memcpy(tag, ct.data() + n, 16);
+        if (run(false, nonce, ct.substr(0, n), {}, reinterpret_cast<unsigned char*>(out), tag)) return true;
+        OPENSSL_cleanse(out, n);
+        return false;
     }
 
 private:
     bool run(bool enc, std::string_view nonce, std::string_view in, std::string_view aad, unsigned char* out,
              unsigned char* tag) const {
-        EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+        // Only the private per-direction Shadowsocks record objects reuse
+        // provider state. Every record supplies a fresh nonce and verifies
+        // its own tag. The shared/stateless API and CCM retain fresh contexts.
+        EVP_CIPHER_CTX* ctx = record_ ? record_.get() : EVP_CIPHER_CTX_new();
+        if (!ctx) throw std::bad_alloc();
         bool ok = false;
         int len = 0;
         do {
-            if (EVP_CipherInit_ex(ctx, cipher_, nullptr, nullptr, nullptr, enc) != 1) break;
-            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, static_cast<int>(nonce.size()), nullptr) != 1) break;
-            if (ccm_ && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, enc ? nullptr : tag) != 1) break;
-            if (!ccm_ && !enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1) break;
-            if (EVP_CipherInit_ex(ctx, nullptr, nullptr, u8(key_), u8(nonce), enc) != 1) break;
-            if (ccm_ && EVP_CipherUpdate(ctx, nullptr, &len, nullptr, static_cast<int>(in.size())) != 1) break;
+            if (record_) {
+                if (nonce.size() != nonce_size()) break;
+                const bool init = !ready_ || encrypting_ != enc;
+                if (EVP_CipherInit_ex(ctx, init ? cipher_ : nullptr, nullptr, init ? u8(key_) : nullptr,
+                                      u8(nonce), enc) != 1) break;
+                if (!enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1) break;
+            } else {
+                if (EVP_CipherInit_ex(ctx, cipher_, nullptr, nullptr, nullptr, enc) != 1) break;
+                if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, static_cast<int>(nonce.size()), nullptr) != 1) break;
+                if (ccm_ && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, enc ? nullptr : tag) != 1) break;
+                if (!ccm_ && !enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1) break;
+                if (EVP_CipherInit_ex(ctx, nullptr, nullptr, u8(key_), u8(nonce), enc) != 1) break;
+                if (ccm_ && EVP_CipherUpdate(ctx, nullptr, &len, nullptr, static_cast<int>(in.size())) != 1) break;
+            }
             if (!aad.empty() && EVP_CipherUpdate(ctx, nullptr, &len, u8(aad), static_cast<int>(aad.size())) != 1) break;
             if (EVP_CipherUpdate(ctx, out, &len, u8(in), static_cast<int>(in.size())) != 1) break;
             if (!ccm_) {
@@ -473,9 +504,17 @@ private:
             if (enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag) != 1) break;
             ok = true;
         } while (false);
-        EVP_CIPHER_CTX_free(ctx);
+        if (record_) {
+            ready_ = ok;
+            encrypting_ = enc;
+            if (!ok) EVP_CIPHER_CTX_reset(ctx);
+        } else {
+            EVP_CIPHER_CTX_free(ctx);
+        }
         return ok;
     }
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> record_{nullptr, EVP_CIPHER_CTX_free};
+    mutable bool ready_ = false, encrypting_ = false;
     Bytes key_;
     bool ccm_;
     EVP_CIPHER* cipher_ = nullptr;
@@ -786,6 +825,14 @@ AeadPtr make_aead(std::string_view n, std::string_view key) {
     if (n == "xchacha8-poly1305") return std::make_unique<ChaChaPolyGeneric>(key, 8, true);
     if (n == "aes-128-gcm-siv" || n == "aes-256-gcm-siv") return std::make_unique<AesGcmSiv>(key);
     return nullptr;
+}
+
+AeadPtr make_record_aead(std::string_view n, std::string_view key) {
+    if (aead_key_size(n) != key.size()) return nullptr;
+    if (n == "aes-128-gcm" || n == "aes-192-gcm" || n == "aes-256-gcm")
+        return std::make_unique<EvpAead>(aes_name(key.size(), "GCM"), key, false, true);
+    if (n == "chacha20-poly1305") return std::make_unique<EvpAead>("ChaCha20-Poly1305", key, false, true);
+    return make_aead(n, key);
 }
 
 bool stream_cipher_sizes(std::string_view n, std::size_t& key_len, std::size_t& iv_len) {

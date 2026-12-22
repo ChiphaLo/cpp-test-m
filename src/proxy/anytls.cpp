@@ -200,11 +200,38 @@ public:
             if (!buffer_.empty()) write_conn({}, dl);
             return;
         }
+        // Once initial padding is finished, keep frame construction within
+        // a reusable 64 KiB TLS-aligned buffer rather than copying a full
+        // HTTP upload block into a fresh allocation on every call.
+        if (!send_padding_ && buffer_.empty() && n >= 64 * 1024) {
+            constexpr std::size_t payload = 64 * 1024 - kHeaderSize;
+            bulk_.reserve(payload + kHeaderSize);
+            try {
+                while (n) {
+                    const auto count = std::min(n, payload);
+                    bulk_.clear();
+                    bulk_.push_back(static_cast<char>(kPsh));
+                    put_be32(bulk_, kSid);
+                    put_be16(bulk_, static_cast<std::uint16_t>(count));
+                    bulk_.append(p, count);
+                    conn_->write_all(bulk_, dl);
+                    p += count;
+                    n -= count;
+                }
+            } catch (const NetError&) {
+                broken_ = true;
+                throw;
+            }
+            return;
+        }
         std::string out;
         out.reserve(n + (n / kMaxFrameData + 1) * kHeaderSize);
         for (std::size_t off = 0; off < n; off += kMaxFrameData) {
             const std::size_t chunk = std::min(kMaxFrameData, n - off);
-            out += frame(kPsh, kSid, std::string_view(p + off, chunk));
+            out.push_back(static_cast<char>(kPsh));
+            put_be32(out, kSid);
+            put_be16(out, static_cast<std::uint16_t>(chunk));
+            out.append(p + off, chunk);
         }
         write_conn(std::move(out), dl);
     }
@@ -356,6 +383,7 @@ private:
         }
     }
 
+    std::string bulk_;
     StreamPtr conn_;
     std::shared_ptr<SharedScheme> shared_;
     std::shared_ptr<const PaddingScheme> padding_;  // fixed for the session's lifetime

@@ -1,8 +1,16 @@
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <random>
+#include <stop_token>
 
 #include "core/challenge.hpp"
+#include "core/task_stop.hpp"
 #include "net/dns.hpp"
 #include "net/http.hpp"
+#include "net/tls.hpp"
 #include "net/url.hpp"
 #include "test_util.hpp"
 #include "proxy/base.hpp"
@@ -23,7 +31,279 @@ std::string hex(const std::string& s) {
     }
     return o;
 }
+
+std::string pattern(std::size_t n, unsigned seed = 1) {
+    std::mt19937 rng(seed);
+    std::string s(n, '\0');
+    for (auto& c : s) c = static_cast<char>(rng());
+    return s;
+}
+
+// Bulk data for the server handlers below, which send it on request (B):
+// enough to switch the client to batched wakeups.
+const std::string& bulk_data() {
+    static const std::string data = pattern(8 << 20);
+    return data;
+}
+
+void read_bulk(net::Stream& s) {
+    s.write_all(std::string("B"), net::after_ms(5000));
+    std::string got(bulk_data().size(), '\0');
+    s.read_exact(got.data(), got.size(), net::after_ms(20000));
+    ASSERT_TRUE(got == bulk_data());
+}
+
+template <class F>
+long long elapsed_ms(F&& f) {
+    const auto start = net::Clock::now();
+    f();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(net::Clock::now() - start).count();
+}
+
+// A TLS server over a test connection that splits its ciphertext into
+// arbitrary pieces, so record boundaries never line up with reads.
+class TlsPeer {
+public:
+    TlsPeer(net::Stream& raw, unsigned seed) : raw_(raw), rng_(seed) {
+        ctx_.reset(SSL_CTX_new(TLS_server_method()));
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
+        std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
+        X509_set_pubkey(cert.get(), key.get());
+        X509_sign(cert.get(), key.get(), EVP_sha256());
+        SSL_CTX_use_certificate(ctx_.get(), cert.get());
+        SSL_CTX_use_PrivateKey(ctx_.get(), key.get());
+        ssl_.reset(SSL_new(ctx_.get()));
+        in_ = BIO_new(BIO_s_mem());
+        out_ = BIO_new(BIO_s_mem());
+        SSL_set_bio(ssl_.get(), in_, out_);
+        SSL_set_accept_state(ssl_.get());
+        for (;;) {
+            const int r = SSL_do_handshake(ssl_.get());
+            send(take());
+            if (r == 1) break;
+            fill();
+        }
+    }
+    std::string read(std::size_t n) {
+        std::string got(n, '\0');
+        for (std::size_t off = 0; off < n;) {
+            const int r = SSL_read(ssl_.get(), got.data() + off, static_cast<int>(n - off));
+            if (r > 0) off += static_cast<std::size_t>(r);
+            else fill();
+        }
+        return got;
+    }
+    std::string seal(const std::string& plain) {
+        EXPECT_EQ(SSL_write(ssl_.get(), plain.data(), static_cast<int>(plain.size())), static_cast<int>(plain.size()));
+        return take();
+    }
+    void send(const std::string& wire) {
+        for (std::size_t off = 0; off < wire.size();) {
+            const std::size_t limit = rng_() % 4 ? 40000 : 7;
+            const auto n = std::min<std::size_t>(wire.size() - off, 1 + rng_() % limit);
+            raw_.write_all(wire.data() + off, n, net::after_ms(5000));
+            off += n;
+            if (rng_() % 8 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+
+private:
+    std::string take() {
+        std::string s(BIO_ctrl_pending(out_), '\0');
+        if (!s.empty()) BIO_read(out_, s.data(), static_cast<int>(s.size()));
+        return s;
+    }
+    void fill() {
+        char buf[4096];
+        const auto n = raw_.read_some(buf, sizeof buf, net::after_ms(5000));
+        if (n == 0) throw std::runtime_error("closed");
+        BIO_write(in_, buf, static_cast<int>(n));
+    }
+    net::Stream& raw_;
+    std::mt19937 rng_;
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx_{nullptr, SSL_CTX_free};
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, SSL_free};
+    BIO *in_ = nullptr, *out_ = nullptr;
+};
 }  // namespace
+
+TEST(TcpStream, SmallRepliesAfterBulkAreNotHeldBack) {
+    TestServer srv([](net::Stream& s) {
+        char c;
+        while (s.read_some(&c, 1, net::after_ms(5000)) == 1)
+            s.write_all(c == 'B' ? bulk_data() : std::string("pong"), net::after_ms(5000));
+    });
+    auto s = net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000));
+    for (int round = 0; round < 2; ++round) {
+        ASSERT_NO_FATAL_FAILURE(read_bulk(*s));
+        const auto ms = elapsed_ms([&] {
+            for (int i = 0; i < 20; ++i) {
+                char got[4];
+                s->write_all(std::string("p"), net::after_ms(5000));
+                s->read_exact(got, sizeof got, net::after_ms(5000));
+                ASSERT_EQ(std::string(got, 4), "pong");
+            }
+        });
+        EXPECT_LT(ms, 1000);
+    }
+    s->close();
+}
+
+// Bulk data in short segments is batched as well; its tail must not be lost
+// or delayed when the sender stops below a full batch.
+TEST(TcpStream, ShortSegmentsKeepTheirTail) {
+    TestServer srv([](net::Stream& s) {
+        char c;
+        while (s.read_some(&c, 1, net::after_ms(5000)) == 1)
+            for (std::size_t off = 0; off < bulk_data().size(); off += 5000)
+                s.write_all(bulk_data().data() + off, std::min<std::size_t>(5000, bulk_data().size() - off),
+                            net::after_ms(5000));
+    });
+    auto s = net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000));
+    const auto ms = elapsed_ms([&] {
+        for (int i = 0; i < 5; ++i) read_bulk(*s);
+    });
+    EXPECT_LT(ms, 5000);
+    s->close();
+}
+
+TEST(TcpStream, WaitAfterBulkEndsOnDeadlineInterruptAndCancellation) {
+    TestServer srv([](net::Stream& s) {
+        char c;
+        while (s.read_some(&c, 1, net::after_ms(10000)) == 1)
+            s.write_all(c == 'B' ? bulk_data() : std::string("pong"), net::after_ms(5000));
+    });
+    auto s = net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000));
+    char buf[64];
+    const auto timed_out = [&](int deadline_ms) {
+        try {
+            s->read_some(buf, sizeof buf, net::after_ms(deadline_ms));
+        } catch (const net::NetError& e) {
+            return e.kind() == net::NetError::Kind::Timeout;
+        }
+        return false;
+    };
+    ASSERT_NO_FATAL_FAILURE(read_bulk(*s));
+    auto ms = elapsed_ms([&] { EXPECT_TRUE(timed_out(100)); });
+    EXPECT_GE(ms, 95);
+    EXPECT_LT(ms, 2000);
+
+    ASSERT_NO_FATAL_FAILURE(read_bulk(*s));
+    {
+        std::jthread waker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            s->interrupt();
+        });
+        ms = elapsed_ms([&] { EXPECT_TRUE(timed_out(8000)); });
+    }
+    EXPECT_LT(ms, 4000);
+
+    ASSERT_NO_FATAL_FAILURE(read_bulk(*s));
+    {
+        std::stop_source stop;
+        core::TaskScope scope(stop.get_token());
+        std::jthread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            stop.request_stop();
+        });
+        ms = elapsed_ms([&] { EXPECT_TRUE(timed_out(8000)); });
+    }
+    EXPECT_LT(ms, 4000);
+
+    // None of these ends the connection.
+    s->write_all(std::string("p"), net::after_ms(5000));
+    s->read_exact(buf, 4, net::after_ms(5000));
+    EXPECT_EQ(std::string(buf, 4), "pong");
+    s->close();
+}
+
+TEST(TlsStream, RecordsSplitAnywhere) {
+    const std::string down = pattern(3 << 20, 2), up = pattern(300000, 3);
+    for (const bool tls12 : {false, true}) {
+        for (const bool record_mode : {false, true}) {
+            SCOPED_TRACE(std::string(tls12 ? "1.2" : "1.3") + (record_mode ? " record" : " stream"));
+            std::atomic<bool> up_ok{false};
+            TestServer srv([&](net::Stream& raw) {
+                TlsPeer peer(raw, 7);
+                up_ok = peer.read(up.size()) == up;
+                std::mt19937 rng(9);
+                std::string wire;
+                for (std::size_t off = 0; off < down.size();) {
+                    const auto n = std::min<std::size_t>(down.size() - off, 1 + rng() % (rng() % 3 ? 16384 : 40));
+                    wire += peer.seal(down.substr(off, n));
+                    off += n;
+                }
+                peer.send(wire);
+                peer.read(1);
+            });
+            net::TlsOptions opt;
+            opt.verify = false;
+            opt.tls12_max = tls12;
+            opt.record_at_a_time = record_mode;
+            auto s = net::tls_client(net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000)), opt,
+                                     net::after_ms(5000));
+            s->write_all(up, net::after_ms(5000));
+            std::string got(down.size(), '\0');
+            s->read_exact(got.data(), got.size(), net::after_ms(20000));
+            EXPECT_TRUE(got == down);
+            EXPECT_TRUE(up_ok);
+            s->write_all(std::string("x"), net::after_ms(5000));
+        }
+    }
+}
+
+TEST(TlsStream, TimeoutInsideARecordLosesNothing) {
+    const std::string first = pattern(16000, 4), second = pattern(100, 5);
+    TestServer srv([&](net::Stream& raw) {
+        TlsPeer peer(raw, 11);
+        peer.read(1);
+        std::string wire = peer.seal(first);
+        wire += peer.seal(second);
+        for (const std::size_t cut : {std::size_t{0}, std::size_t{3}, std::size_t{9000}}) {
+            const std::size_t end = cut == 0 ? 3 : cut == 3 ? 9000 : wire.size();
+            raw.write_all(wire.data() + cut, end - cut, net::after_ms(5000));
+            peer.read(1);
+        }
+    });
+    net::TlsOptions opt;
+    opt.verify = false;
+    auto s = net::tls_client(net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000)), opt, net::after_ms(5000));
+    std::string got(first.size() + second.size(), '\0');
+    for (int i = 0; i < 2; ++i) {
+        s->write_all(std::string("x"), net::after_ms(5000));
+        EXPECT_THROW(s->read_some(got.data(), got.size(), net::after_ms(100)), net::NetError);
+    }
+    s->write_all(std::string("x"), net::after_ms(5000));
+    s->read_exact(got.data(), got.size(), net::after_ms(5000));
+    EXPECT_TRUE(got == first + second);
+    s->write_all(std::string("x"), net::after_ms(5000));
+}
+
+// The callback writes to the connection whose read is waiting.
+TEST(TlsStream, CooperativeReadMayWriteToTheSameConnection) {
+    TestServer srv([&](net::Stream& raw) {
+        TlsPeer peer(raw, 13);
+        for (int i = 0; i < 50; ++i) peer.send(peer.seal(peer.read(1000)));
+    });
+    net::TlsOptions opt;
+    opt.verify = false;
+    auto s = net::tls_client(net::tcp_connect("127.0.0.1", srv.port(), net::after_ms(5000)), opt, net::after_ms(5000));
+    const std::string sent = pattern(50000, 6);
+    std::string got(sent.size(), '\0');
+    std::size_t off = 0;
+    {
+        net::ReadCooperation cooperate([&] {
+            if (off == sent.size()) return;
+            s->write_all(sent.data() + off, 1000, net::after_ms(5000));
+            off += 1000;
+        });
+        s->read_exact(got.data(), got.size(), net::after_ms(10000));
+    }
+    EXPECT_TRUE(got == sent);
+}
 
 TEST(Url, ParseAndQuery) {
     auto u = net::Url::parse("https://user@example.com:8443/a%20b?x=1#frag");
@@ -61,6 +341,36 @@ TEST(Http, ChunkedBodyAndRedirect) {
     auto cookies = resp.cookies();
     ASSERT_EQ(cookies.size(), 1u);
     EXPECT_EQ(cookies[0].name, "a");
+}
+
+TEST(Shadowsocks, OrderedRecordsMatchStatelessAndRejectModifiedTags) {
+    for (const char* method : {"aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"}) {
+        SCOPED_TRACE(method);
+        const auto key = proxy::crypto::random_bytes(proxy::crypto::aead_key_size(method));
+        auto ref = proxy::crypto::make_aead(method, key);
+        auto enc = proxy::crypto::make_record_aead(method, key);
+        auto dec = proxy::crypto::make_record_aead(method, key);
+        std::string nonce(12, 0);
+        for (int len : {2, 16383, 2, 65535, 7, 200}) {
+            ++nonce[0];
+            const auto input = proxy::crypto::random_bytes(len);
+            std::string packet(input.size() + enc->overhead(), 0), out;
+            enc->seal_to(packet.data(), nonce, input);
+            ASSERT_EQ(packet, ref->seal(nonce, input));
+            std::string direct(input.size(), 1);
+            ASSERT_TRUE(dec->open_to(direct.data(), nonce, packet));
+            ASSERT_EQ(direct, input);
+            ASSERT_TRUE(dec->open(nonce, packet, out));
+            ASSERT_EQ(out, input);
+            if (len == 65535) {
+                packet.back() ^= 1;
+                EXPECT_FALSE(dec->open(nonce, packet, out));
+                EXPECT_TRUE(out.empty());
+                EXPECT_FALSE(dec->open_to(direct.data(), nonce, packet));
+                EXPECT_EQ(direct, std::string(input.size(), 0));
+            }
+        }
+    }
 }
 
 TEST(Shadowsocks, KeyDerivation) {

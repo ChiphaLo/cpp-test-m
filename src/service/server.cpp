@@ -11,11 +11,12 @@
 
 namespace ms::service {
 
-Server::Server(std::shared_ptr<boost::asio::ssl::context> tls) {
+Server::Server(std::shared_ptr<boost::asio::ssl::context> tls, std::uint64_t max_connections) {
     const auto& cfg = core::gcfg();
     auto filter = std::make_shared<IpFilter>(cfg.AllowIPs);
     ListenerOptions opt;
     opt.binder = cfg.Binder;
+    opt.max_connections = max_connections;
     // Upstream serves TLS on TCP only (a unix socket is always plain).
     if (cfg.MiaoKoSignedTLS && !(cfg.Binder.size() && cfg.Binder.front() == '/')) opt.tls = std::move(tls);
     opt.allow = [filter](const std::string& ip) { return filter->allowed(ip); };
@@ -29,7 +30,7 @@ Server::Server(std::shared_ptr<boost::asio::ssl::context> tls) {
             conn->close();
             return;
         }
-        handle_ws_session(conn, conn->remote());
+        handle_ws_session(conn, conn->remote(), true);
     };
     listener_ = std::make_unique<WsListener>(std::move(opt));
 }

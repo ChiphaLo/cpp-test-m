@@ -4,6 +4,7 @@
 #include <random>
 
 #include "core/log.hpp"
+#include "core/task_stop.hpp"
 
 namespace ms::service {
 
@@ -20,11 +21,12 @@ int random_below(int n) {
 }  // namespace
 
 Controller::Controller(std::string name, std::uint64_t concurrency, std::chrono::milliseconds interval,
-                       std::chrono::milliseconds empty_wait)
+                       std::chrono::milliseconds empty_wait, std::shared_ptr<QueueBudget> budget)
     : name_(std::move(name)),
       concurrency_(clamp_concurrency(concurrency)),
       interval_(interval),
-      empty_wait_(empty_wait.count() > 0 ? empty_wait : std::chrono::milliseconds(200)) {}
+      empty_wait_(empty_wait.count() > 0 ? empty_wait : std::chrono::milliseconds(200)),
+      budget_(std::move(budget)) {}
 
 Controller::~Controller() { stop(); }
 
@@ -36,15 +38,23 @@ void Controller::start() {
 }
 
 void Controller::stop() {
+    std::vector<WrapperPtr> pending;
     {
         std::lock_guard lk(mu_);
         stopping_ = true;
+        for (const auto& [id, w] : active_) w->stop.request_stop();
+        for (auto& w : poll_) w->dequeue();
+        pending.swap(poll_);
         woken_ = true;
     }
     wake_cv_.notify_all();
     if (dispatcher_.joinable() && dispatcher_.get_id() != std::this_thread::get_id()) dispatcher_.join();
     std::unique_lock lk(mu_);
     idle_cv_.wait(lk, [&] { return workers_ == 0; });
+    lk.unlock();
+    // Drain callbacks outside mu and after running completions. Partially
+    // dispatched batches may already have exited; Wrapper enforces once.
+    for (const auto& w : pending) w->exit(ExitCode::Interrupt);
 }
 
 void Controller::signal_wake() {
@@ -58,6 +68,7 @@ Controller::WrapperPtr Controller::remove_unsafe(const std::string& id) {
                                [&](const WrapperPtr& w) {
                                    if (w->item->id() == id) {
                                        found = w;
+                                       w->dequeue();
                                        return true;
                                    }
                                    return false;
@@ -80,6 +91,7 @@ std::pair<int, Controller::WrapperPtr> Controller::populate(std::vector<std::pai
             // Fully handed out: leaves the queue; exits when its last node is released.
             if (picked->counter >= picked->item->count()) remove_unsafe(picked->item->id());
             ++current_;
+            active_[picked->item->id()] = picked;
             ++running_task_[picked->item->id()];
             return {static_cast<int>(counter), picked};
         }
@@ -96,14 +108,19 @@ void Controller::release(const WrapperPtr& w) {
         --running;
         const bool waiting =
             std::any_of(poll_.begin(), poll_.end(), [&](const WrapperPtr& p) { return p->item->id() == id; });
-        if (!waiting && running == 0) {
+        // A paused multi-node batch may be queued but have no running
+        // worker. Only the queue should own it between dispatches.
+        if (running == 0) {
             running_task_.erase(id);
-            exit_now = true;
+            active_.erase(id);
+            exit_now = !waiting;
         }
-        if (current_ > 0) --current_;
-        signal_wake();
     }
-    if (exit_now) w->exit(ExitCode::Success);
+    // Final serialization and transport writes count against concurrency.
+    if (exit_now) w->exit(w->stop.stop_requested() ? ExitCode::Interrupt : ExitCode::Success);
+    std::lock_guard lk(mu_);
+    --current_;
+    signal_wake();
 }
 
 void Controller::run() {
@@ -120,18 +137,30 @@ void Controller::run() {
                        w->item->id(), index);
             ++workers_;
             lk.unlock();
-            std::thread([this, w = w, index = index] {
+            auto work = [this, index = index](WrapperPtr job) {
                 try {
-                    w->item->yield(index, *this);
+                    core::TaskScope scope(job->stop.get_token());
+                    if (!core::cancelled()) job->item->yield(index, *this);
                 } catch (const std::exception& e) {
                     log::error("Task population err, {}", e.what());
                 } catch (...) {
                     log::error("Task population err");
                 }
-                release(w);
+                release(job);
+                job.reset();
                 std::lock_guard g(mu_);
                 if (--workers_ == 0) idle_cv_.notify_all();
-            }).detach();
+            };
+            try {
+                std::thread(work, w).detach();
+            } catch (const std::system_error& e) {
+                // Dispatch already reserved the index and capacity. Run the
+                // same completion path synchronously, never lose the node.
+                log::warn("Task worker unavailable, running inline: {}", e.what());
+                work(w);
+            }
+            // Never retain a completed batch or its budget during PauseSecond.
+            w.reset();
             if (interval_.count() > 0) {
                 std::unique_lock sl(mu_);
                 wake_cv_.wait_for(sl, interval_, [&] { return stopping_; });
@@ -144,11 +173,23 @@ void Controller::run() {
     }
 }
 
-PollItemPtr Controller::push(PollItemPtr item) {
+PollItemPtr Controller::push(PollItemPtr item, std::uint64_t wire_bytes) {
     {
         std::lock_guard lk(mu_);
-        poll_.push_back(std::make_shared<Wrapper>());
-        poll_.back()->item = item;
+        if (stopping_) return {};
+        auto w = std::make_shared<Wrapper>();
+        w->item = item;
+        if (budget_ && budget_->limit) {
+            if (!budget_->acquire()) return {};
+            w->reservation = budget_;
+        }
+        if (budget_) {
+            w->nodes = static_cast<std::uint64_t>(item->count());
+            w->bytes = wire_bytes;
+            if (!budget_->reserve(w->nodes, w->bytes)) return {};
+            w->live_budget = budget_;
+        }
+        poll_.push_back(std::move(w));
         signal_wake();
     }
     return item;
@@ -159,6 +200,10 @@ void Controller::remove(const std::string& id, ExitCode code) {
     {
         std::lock_guard lk(mu_);
         removed = remove_unsafe(id);
+        if (!removed) {
+            if (auto it = active_.find(id); it != active_.end()) removed = it->second;
+        }
+        if (removed && code != ExitCode::Success) removed->stop.request_stop();
         signal_wake();
     }
     if (removed && code != ExitCode::Success) {

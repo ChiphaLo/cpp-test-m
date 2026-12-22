@@ -59,9 +59,23 @@ public:
     virtual std::size_t overhead() const { return 16; }
     // Returns ciphertext || tag.
     virtual Bytes seal(std::string_view nonce, std::string_view plaintext, std::string_view aad = {}) const = 0;
+    // Writes a complete, authenticated record of plaintext.size() + overhead()
+    // bytes to a non-aliasing buffer.
+    virtual void seal_to(char* out, std::string_view nonce, std::string_view plaintext) const {
+        const Bytes record = seal(nonce, plaintext);
+        record.copy(out, record.size());
+    }
     // Returns false when authentication fails.
     virtual bool open(std::string_view nonce, std::string_view ciphertext, Bytes& plaintext,
                       std::string_view aad = {}) const = 0;
+    // As open(), into a buffer of ciphertext.size() - overhead() bytes, which
+    // is wiped when authentication fails.
+    virtual bool open_to(char* out, std::string_view nonce, std::string_view ciphertext) const {
+        Bytes plain;
+        if (!open(nonce, ciphertext, plain)) return false;
+        plain.copy(out, plain.size());
+        return true;
+    }
 };
 using AeadPtr = std::unique_ptr<Aead>;
 
@@ -70,6 +84,8 @@ using AeadPtr = std::unique_ptr<Aead>;
 // xchacha8-poly1305, aes-128-gcm-siv, aes-256-gcm-siv. Returns null for an
 // unknown name or a key of the wrong size.
 AeadPtr make_aead(std::string_view name, std::string_view key);
+// For one ordered TCP direction only. Never share across threads or sessions.
+AeadPtr make_record_aead(std::string_view name, std::string_view key);
 std::size_t aead_key_size(std::string_view name);  // 0 if unknown
 
 // ---------------------------------------------------------- stream ciphers

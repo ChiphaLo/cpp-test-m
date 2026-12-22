@@ -1,4 +1,5 @@
 // PING macro (service/macros/ping).
+#include "core/task_stop.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -271,7 +272,7 @@ void run(PingMacro& obj, const vendors::VendorPtr& p, const std::string& url, st
     std::vector<std::uint16_t> rtts, reqs;
     std::vector<int> codes;
     unsigned failed = 0;
-    for (int i = 0; i < with_avg; ++i) {
+    for (int i = 0; i < with_avg && !core::cancelled(); ++i) {
         try {
             auto s = perform(p, url, static_cast<std::int64_t>(std::min<std::uint64_t>(timeout_ms, INT64_MAX / 2)));
             obj.MaxRTT = std::max(obj.MaxRTT, s.rtt);

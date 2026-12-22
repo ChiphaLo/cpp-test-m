@@ -26,6 +26,7 @@ struct GlobalConfig {
     std::string Path = "/";
     std::vector<std::string> ConnectURLs;
     // Extensions of the C++ port
+    bool UnpacedUpload = false;
     std::string TLSCertFile;   // -mtls certificate (PEM); generated when empty
     std::string TLSKeyFile;
 

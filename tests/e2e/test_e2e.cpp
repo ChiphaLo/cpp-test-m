@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstdlib>
+#include <future>
 #include <thread>
 
 #include "../interop/mihomo_harness.hpp"
@@ -158,6 +159,43 @@ TEST_F(E2E, InboundServerRunsSignedRequest) {
     EXPECT_TRUE(c.progress.front().Progress.has_value());
     check_result(c);
     server.stop();
+}
+
+TEST(WebSocket, BackpressureResumesInOrder) {
+    service::ListenerOptions opt;
+    opt.binder = "127.0.0.1:0";
+    opt.allow = [](const std::string& ip) { return ip == "127.0.0.1"; };
+    auto ready = std::make_shared<std::promise<service::WsConnPtr>>();
+    opt.on_upgrade = [ready](service::WsConnPtr conn, const std::string&) { ready->set_value(conn); };
+    service::WsListener listener(std::move(opt));
+    listener.start();
+    auto client = service::ws_dial("ws://127.0.0.1:" + std::to_string(listener.port()) + "/test", 3s);
+    ASSERT_TRUE(client.conn) << client.error;
+    auto future = ready->get_future();
+    ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    auto peer = future.get();
+    peer->start_keepalive(30ms, 200ms);
+    for (int i = 0; i < 80; ++i) ASSERT_TRUE(client.conn->write_text(std::to_string(i), 2s));
+    std::this_thread::sleep_for(450ms);
+    EXPECT_FALSE(peer->end().ended);
+    for (int i = 0; i < 80; ++i) ASSERT_EQ(peer->read(2s), std::to_string(i));
+    peer->close();
+    client.conn->close();
+}
+
+TEST_F(E2E, AdmissionWaitsForFreeSlotAndResumes) {
+    service::Server server(nullptr, 1);
+    server.start();
+    const auto url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/miaospeed";
+    auto first = service::ws_dial(url, 3s);
+    ASSERT_TRUE(first.conn) << first.error;
+    auto next = std::async(std::launch::async, [url] { return service::ws_dial(url, 3s); });
+    EXPECT_EQ(next.wait_for(150ms), std::future_status::timeout);
+    first.conn->close();
+    auto second = next.get();
+    ASSERT_TRUE(second.conn) << second.error;
+    server.stop();  // close callbacks must be safe after listener shutdown
+    second.conn->close();
 }
 
 TEST_F(E2E, RejectsWrongPathSignatureWhitelistAndIp) {

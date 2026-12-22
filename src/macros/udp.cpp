@@ -1,4 +1,5 @@
 // UDP macro: RFC 5780 NAT behaviour discovery (service/macros/udp).
+#include "core/task_stop.hpp"
 #include <arpa/inet.h>
 #include <openssl/rand.h>
 
@@ -149,6 +150,7 @@ public:
     bool has_other = false;
 
     RtErr round_trip(const std::string& msg, const net::Endpoint& to, std::optional<Message>& out) {
+        if (core::cancelled()) return RtErr::Closed;
         try {
             c_.send_to(msg.data(), msg.size(), to, net::Clock::now() + timeout_);
         } catch (const std::exception&) {
@@ -295,13 +297,17 @@ void UdpMacro::run(const vendors::VendorPtr& proxy, const protocol::SlaveRequest
             return nullptr;
         }
     };
-    std::thread mt([&] {
+    std::jthread mt([&, token = core::task_token] {
+        core::TaskScope scope(token);
+        if (core::cancelled()) return;
         if (auto c = dial()) {
             m = stun::mapping_tests(*c, addr, timeout);
             c->close();
         }
     });
-    std::thread ft([&] {
+    std::jthread ft([&, token = core::task_token] {
+        core::TaskScope scope(token);
+        if (core::cancelled()) return;
         if (auto c = dial()) {
             f = stun::filtering_tests(*c, addr, timeout);
             c->close();

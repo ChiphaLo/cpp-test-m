@@ -4,6 +4,7 @@
 #include <cmath>
 #include <thread>
 
+#include "core/task_stop.hpp"
 #include "macros/macro.hpp"
 #include "matrices/matrix.hpp"
 #include "test_util.hpp"
@@ -187,6 +188,25 @@ TEST(Matrices, ScriptEntryAndFormatter) {
     auto res = macros::script::format_extra_matrix(script, ms[0]->script_view());
     EXPECT_EQ(res.Text, "rtt 42ms");
     EXPECT_EQ(res.Color, "green");
+}
+
+TEST(Macros, CancelsRunningAndPendingScripts) {
+    std::stop_source source;
+    auto r = request_with({"TEST_SCRIPT"});
+    r.Configs.Scripts.emplace();
+    for (int i = 0; i < 3; ++i)
+        r.Configs.Scripts->push_back({std::to_string(i), "media", "function handler(){while(true){}}", 3000});
+    macros::ScriptMacro m;
+    auto proxy = vendors::build("Local", "node", "");
+    std::jthread cancel([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        source.request_stop();
+    });
+    auto start = std::chrono::steady_clock::now();
+    core::TaskScope scope(source.get_token());
+    m.run(proxy, r);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_TRUE(m.Store.empty());
 }
 
 TEST(Macros, ScriptMacroStoresResults) {

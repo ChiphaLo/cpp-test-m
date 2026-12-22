@@ -59,6 +59,7 @@ struct ListenerOptions {
     std::function<bool(const std::string& ip)> allow;
     // Called on its own thread for every completed upgrade.
     std::function<void(WsConnPtr conn, const std::string& path)> on_upgrade;
+    std::uint64_t max_connections = 0;  // 0 = unlimited; includes pending handshakes
 };
 
 class WsListener {

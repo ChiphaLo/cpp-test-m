@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,11 +39,42 @@ public:
 };
 using PollItemPtr = std::shared_ptr<PollItem>;
 
+// Shared by the speed and connectivity queues. Counts batches with
+// undispatched nodes, not running workers or individual nodes.
+struct QueueBudget {
+    explicit QueueBudget(std::uint64_t n) : limit(n) {}
+    const std::uint64_t limit;
+    // Separate live resource accounting from queued batch slots. Reservations
+    // survive dispatch until the last worker and its result handler finish.
+    std::mutex resources;
+    std::uint64_t nodes = 0, bytes = 0;
+    static constexpr std::uint64_t max_nodes = 50000, max_bytes = 256ull << 20;
+    bool reserve(std::uint64_t n, std::uint64_t b) {
+        std::lock_guard lock(resources);
+        if (n > max_nodes - nodes || b > max_bytes - bytes) return false;
+        nodes += n;
+        bytes += b;
+        return true;
+    }
+    void refund(std::uint64_t n, std::uint64_t b) {
+        std::lock_guard lock(resources);
+        nodes -= n;
+        bytes -= b;
+    }
+    std::atomic<std::uint64_t> used{0};
+    bool acquire() {
+        auto n = used.load();
+        while (n < limit)
+            if (used.compare_exchange_weak(n, n + 1)) return true;
+        return false;
+    }
+};
+
 class Controller {
 public:
     // `concurrency` is clamped like structs.WithInDefault(c, 1, 64, 16).
     Controller(std::string name, std::uint64_t concurrency, std::chrono::milliseconds interval,
-               std::chrono::milliseconds empty_wait);
+               std::chrono::milliseconds empty_wait, std::shared_ptr<QueueBudget> budget = {});
     ~Controller();
     Controller(const Controller&) = delete;
     Controller& operator=(const Controller&) = delete;
@@ -54,7 +86,8 @@ public:
     // Stops dispatching and waits for running nodes to finish.
     void stop();
 
-    PollItemPtr push(PollItemPtr item);
+    // Returns nullptr when stopped or out of admission slots.
+    PollItemPtr push(PollItemPtr item, std::uint64_t wire_bytes = 0);
     void remove(const std::string& id, ExitCode code);
 
     // Indexes not handed out yet, over all queued batches.
@@ -65,9 +98,25 @@ private:
     struct Wrapper {
         PollItemPtr item;
         std::int64_t counter = 0;
+        std::stop_source stop;
+        std::shared_ptr<QueueBudget> reservation, live_budget;
+        std::uint64_t nodes = 0, bytes = 0;
+        void dequeue() {
+            if (reservation) {
+                --reservation->used;
+                reservation.reset();
+            }
+        }
+        ~Wrapper() {
+            dequeue();
+            if (live_budget) live_budget->refund(nodes, bytes);
+        }
         std::once_flag exit_once;
         void exit(ExitCode c) {
-            std::call_once(exit_once, [&] { item->on_exit(c); });
+            std::call_once(exit_once, [&] {
+                try { item->on_exit(c); }
+                catch (...) { /* a failing observer must not strand a worker slot */ }
+            });
         }
     };
     using WrapperPtr = std::shared_ptr<Wrapper>;
@@ -89,6 +138,8 @@ private:
     bool woken_ = false;
     bool stopping_ = false;
     std::vector<WrapperPtr> poll_;
+    std::shared_ptr<QueueBudget> budget_;
+    std::map<std::string, WrapperPtr> active_;
     std::map<std::string, int> running_task_;
     unsigned current_ = 0;
     unsigned workers_ = 0;

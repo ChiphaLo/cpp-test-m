@@ -142,6 +142,7 @@ bool iequal(std::string_view a, std::string_view b) {
 net::IPStacks exec_ip_check(const vendors::VendorPtr& p, const std::string& script, net::Network network) {
     net::IPStacks out;
     engine::Vm vm(p, network);
+    vm.set_timeout(std::chrono::seconds(30));
     vm.run(std::string(resources::predefined_js) + std::string(resources::default_ip_js) + script);
     std::string caller = vm.has_function("ip_resolve") ? "ip_resolve" : "ip_resolve_default";
     auto ret = vm.call(caller);
@@ -168,6 +169,7 @@ net::IPStacks exec_ip_check(const vendors::VendorPtr& p, const std::string& scri
 GeoInfoPtr exec_geo_check(const vendors::VendorPtr& p, const std::string& script, const std::string& ip,
                           net::Network network) {
     engine::Vm vm(p, network);
+    vm.set_timeout(std::chrono::seconds(30));
     vm.run(std::string(resources::predefined_js) + (script.empty() ? std::string(resources::default_geoip_js) : script));
     auto ret = vm.call("handler", {engine::Arg::str(ip)});
     if (engine::throw_exec_task_err("GeoCheck", ret.error)) return nullptr;

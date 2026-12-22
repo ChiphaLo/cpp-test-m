@@ -1,3 +1,4 @@
+#include "core/task_stop.hpp"
 #include "vendors/request.hpp"
 
 #include <algorithm>
@@ -43,7 +44,7 @@ std::optional<net::HttpResponse> request(const VendorPtr& p, const net::HttpRequ
 std::optional<net::HttpResponse> request_with_retry(const VendorPtr& p, int retry, std::int64_t timeout_ms,
                                                     const net::HttpRequest& req) {
     std::optional<net::HttpResponse> resp;
-    for (int i = 0; !resp && i < within(retry, 1, 10); ++i) resp = request(p, req, timeout_ms);
+    for (int i = 0; !core::cancelled() && !resp && i < within(retry, 1, 10); ++i) resp = request(p, req, timeout_ms);
     return resp;
 }
 
@@ -90,7 +91,7 @@ NetCatResult netcat(const VendorPtr& p, const std::string& addr, const std::stri
 NetCatResult netcat_with_retry(const VendorPtr& p, int retry, std::int64_t timeout_ms, const std::string& addr,
                                const std::string& data, net::Network network) {
     NetCatResult r{"", "request not send"};
-    for (int i = 0; !r.error.empty() && i < within(retry, 1, 10); ++i) r = netcat(p, addr, data, network, timeout_ms);
+    for (int i = 0; !core::cancelled() && !r.error.empty() && i < within(retry, 1, 10); ++i) r = netcat(p, addr, data, network, timeout_ms);
     return r;
 }
 

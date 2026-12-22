@@ -63,6 +63,6 @@ private:
 
 // Runs the request/response loop until the connection ends; returns the
 // reason (WsEnd of the connection, or the reason the backend ended it).
-WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote);
+WsEnd handle_ws_session(const WsConnPtr& conn, const std::string& remote, bool inbound = false);
 
 }  // namespace ms::service
