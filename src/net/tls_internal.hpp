@@ -12,6 +12,9 @@ namespace ms::net {
 // Quic  - quic-go's TLS 1.3 handshake (metacubex/tls QUIC API).
 enum class TlsContextKind { Proxy = 0, Probe = 1, Quic = 2 };
 
+// The key exchange groups a context of this kind offers: upstream's list,
+// less the groups the linked OpenSSL lacks (the ML-KEM hybrids before 3.5).
+std::string tls_groups(TlsContextKind kind);
 // Borrowed process-wide context. It holds no trust roots: see use_root_store.
 SSL_CTX* client_tls_context(bool embedded_only, TlsContextKind kind = TlsContextKind::Proxy);
 // The process-wide trust roots (bundled, plus the system's unless

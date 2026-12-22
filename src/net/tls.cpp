@@ -12,7 +12,10 @@
 #include <arpa/inet.h>
 
 #include <cctype>
+#include <cstdint>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 #include "resources/embedded.hpp"
 
@@ -74,14 +77,52 @@ constexpr const char* kCiphers12 =
     "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA";
 constexpr const char* kCiphers13 = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
 
+// Certificate compression arrived in OpenSSL 3.2; Go offers none, and older
+// libraries never send the extension either.
+constexpr uint64_t kNoCertCompression =
+#if defined(SSL_OP_NO_TX_CERTIFICATE_COMPRESSION) && defined(SSL_OP_NO_RX_CERTIFICATE_COMPRESSION)
+    SSL_OP_NO_TX_CERTIFICATE_COMPRESSION | SSL_OP_NO_RX_CERTIFICATE_COMPRESSION;
+#else
+    0;
+#endif
+
+// The groups of `spec` that the linked libssl knows, in order. Each group is
+// tried on its own, so one the library lacks (the ML-KEM hybrids before
+// OpenSSL 3.5, or a build without them) is left out instead of failing the
+// whole list. Key share markers ('*') arrived with OpenSSL 3.5 as well: an
+// older library sends one key share, for the first group kept.
+std::string filter_groups(const char* spec) {
+    SSL_CTX* probe = SSL_CTX_new(TLS_client_method());
+    if (!probe) throw NetError(NetError::Kind::Protocol, "tls: cannot create a context: " + ssl_error_string());
+    const bool markers = SSL_CTX_set1_groups_list(probe, "*X25519") == 1;
+    std::string out;
+    std::string_view rest(spec);
+    while (!rest.empty()) {
+        const auto colon = rest.find(':');
+        std::string_view item = rest.substr(0, colon);
+        rest = colon == std::string_view::npos ? std::string_view{} : rest.substr(colon + 1);
+        const bool share = !item.empty() && item.front() == '*';
+        if (share) item.remove_prefix(1);
+        const std::string name(item);
+        if (name.empty() || SSL_CTX_set1_groups_list(probe, name.c_str()) != 1) continue;
+        if (!out.empty()) out += ':';
+        if (share && markers) out += '*';
+        out += name;
+    }
+    SSL_CTX_free(probe);
+    ERR_clear_error();
+    return out;
+}
+
 void apply_go_profile(SSL_CTX* c, TlsContextKind kind) {
     const bool tls13 = kind == TlsContextKind::Quic;
     SSL_CTX_set_min_proto_version(c, tls13 ? TLS1_3_VERSION : TLS1_2_VERSION);
-    SSL_CTX_set_options(c, SSL_OP_NO_TICKET | SSL_OP_NO_ENCRYPT_THEN_MAC | SSL_OP_NO_TX_CERTIFICATE_COMPRESSION |
-                               SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
+    SSL_CTX_set_options(c, SSL_OP_NO_TICKET | SSL_OP_NO_ENCRYPT_THEN_MAC | kNoCertCompression);
     SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
-    const char* groups = kind == TlsContextKind::Probe ? kProbeGroups : kProxyGroups;
-    if (SSL_CTX_set1_groups_list(c, groups) != 1 ||
+    const std::string groups = tls_groups(kind);
+    if (groups.empty())
+        throw NetError(NetError::Kind::Protocol, "tls: the linked OpenSSL supports none of the key exchange groups");
+    if (SSL_CTX_set1_groups_list(c, groups.c_str()) != 1 ||
         SSL_CTX_set1_sigalgs_list(c, tls13 ? tls13_sigalgs() : kSigalgs12) != 1 ||
         SSL_CTX_set_cipher_list(c, kCiphers12) != 1 || SSL_CTX_set_ciphersuites(c, kCiphers13) != 1)
         throw NetError(NetError::Kind::Protocol, "tls: cannot configure the client profile: " + ssl_error_string());
@@ -92,6 +133,15 @@ void apply_go_profile(SSL_CTX* c, TlsContextKind kind) {
 }
 
 }  // namespace
+
+std::string tls_groups(TlsContextKind kind) {
+    static std::once_flag once[3];
+    static std::string groups[3];
+    const int k = static_cast<int>(kind);
+    std::call_once(once[k],
+                   [&] { groups[k] = filter_groups(kind == TlsContextKind::Probe ? kProbeGroups : kProxyGroups); });
+    return groups[k];
+}
 
 SSL_CTX* client_tls_context(bool embedded_only, TlsContextKind kind) {
     static std::once_flag once[2][3];

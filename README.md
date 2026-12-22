@@ -113,7 +113,7 @@ reality-opts:
 
 ## ECH（Encrypted Client Hello）
 
-TLS 客户端按上游实际发出的握手配置 OpenSSL：代理节点的 TLS 和 QUIC 与 mihomo 所用的 metacubex/tls 一致（密钥交换依次为 X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、X25519、P-256、P-384、P-521，前两种 X25519MLKEM768 与 X25519 预先发送密钥；签名算法、TLS 1.2 / 1.3 密码套件及其顺序与 Go 相同；请求 OCSP 与 SCT；不用会话票据和 encrypt-then-MAC）。miaospeed 自身的测速、DNS 与延迟请求按 Go 标准库的握手（没有两种 SecP*MLKEM 混合方案，不带 ALPN），SNI 为 IP 时不发送 server_name。证书校验所需的根证书在第一次校验时才加载。OpenSSL 无法改动的部分仍与 Go 不同：扩展的排列顺序、TLS 1.3 套件排在 1.2 之前、ec_point_formats 多列出两种压缩格式、带 psk_key_exchange_modes、不带 signature_algorithms_cert。
+TLS 客户端按上游实际发出的握手配置 OpenSSL：代理节点的 TLS 和 QUIC 与 mihomo 所用的 metacubex/tls 一致（密钥交换依次为 X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、X25519、P-256、P-384、P-521，前两种 X25519MLKEM768 与 X25519 预先发送密钥；链接的 OpenSSL 缺少的组会跳过，例如 3.0–3.4 没有 ML-KEM 混合方案，也不能指定多个预先发送的密钥，这时依次为 X25519、P-256、P-384、P-521，只为 X25519 预先发送密钥；签名算法、TLS 1.2 / 1.3 密码套件及其顺序与 Go 相同；请求 OCSP 与 SCT；不用会话票据和 encrypt-then-MAC）。miaospeed 自身的测速、DNS 与延迟请求按 Go 标准库的握手（没有两种 SecP*MLKEM 混合方案，不带 ALPN），SNI 为 IP 时不发送 server_name。证书校验所需的根证书在第一次校验时才加载。OpenSSL 无法改动的部分仍与 Go 不同：扩展的排列顺序、TLS 1.3 套件排在 1.2 之前、ec_point_formats 多列出两种压缩格式、带 psk_key_exchange_modes、不带 signature_algorithms_cert。
 
 基于 TCP 的 TLS 节点（Trojan、VMess、VLESS、AnyTLS、TrustTunnel、GostRelay、X365、HTTP/SOCKS over TLS 等）支持 mihomo 的 `ech-opts`：
 
