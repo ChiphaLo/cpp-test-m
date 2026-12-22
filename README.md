@@ -285,6 +285,8 @@ Shadowsocks、Snell 的 `restls` 插件，以及 AnyTLS、Trojan、VMess、VLESS
 - `-mtls` 在没有嵌入证书、也没有 `-serverpublickey` 时，运行时生成一张自签名证书并给出警告（Go 版需要编译时嵌入）。
 - Local vendor 额外支持 UDP（上游不支持），因此本地 `UDP_TYPE` 能得到结果。
 - `DownloadDuration <= 0` 时安全地返回空结果，而 Go 版会 panic。
+- 上行测速每个请求持续测速时长的一半，按毫秒计算（至少 500 ms）；Go 版按整秒计算，1 秒的上行测速每个请求立即结束，结果恒为 0。
+- 在 glibc 上把 malloc arena 数限制为 2（可用环境变量 `MALLOC_ARENA_MAX` 覆盖），避免每个测试线程各占一个 arena 导致常驻内存只涨不降。
 - `fetch` 按上游解析 `Set-Cookie`，包括 `SameSite`、`Quoted`、`Partitioned` 和 `Unparsed`。`Expires` 序列化为上游同格式的时间字符串，未设值时为 `0001-01-01T00:00:00Z`；脚本中它不是 JS Date，仅提供 `String`、`IsZero`、`Unix` 等常用方法，不完整模拟 Go `time.Time`。非标准时区缩写不查询本机时区。
 - 宏的执行顺序固定（Go 遍历 map 时顺序随机）。
 - 测速下载不发送 `Accept-Encoding: gzip`；ping 的耗时按首字节计算。
@@ -303,6 +305,8 @@ cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-asan
 ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan --output-on-failure
 ```
+
+`miaospeed server` 收到退出信号后用 `std::_Exit` 退出（测试任务可能还阻塞在网络上），这会跳过 LeakSanitizer 的退出检查；ASan 构建会在 `_Exit` 前主动做一次泄漏检查，所以直接对 ASan 版服务端发 SIGINT 即可得到泄漏报告。ASan 构建 `src/service/ws.cpp` 一个文件约需 6.5 GB 内存，内存不大的机器请降低并行度。
 
 长时间运行的上涨用 `scripts/soak_server.sh` 检查：它让同一个服务端进程反复处理签名测速会话，每轮记录常驻内存、线程数和文件句柄。
 

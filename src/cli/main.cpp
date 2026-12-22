@@ -4,6 +4,16 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#if defined(__SANITIZE_ADDRESS__)
+#define MS_WITH_LSAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MS_WITH_LSAN 1
+#endif
+#endif
+#ifdef MS_WITH_LSAN
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <signal.h>
 
 #include <algorithm>
@@ -308,6 +318,10 @@ int run_server(const std::vector<std::string>& args) {
     if (server) server->stop();
     service::cleanup_server();
     std::fflush(stdout);
+#ifdef MS_WITH_LSAN
+    // _Exit skips LeakSanitizer's exit-time check; run it here in ASan builds.
+    __lsan_do_leak_check();
+#endif
     std::_Exit(0);  // tasks may still be blocked on the network
 }
 
