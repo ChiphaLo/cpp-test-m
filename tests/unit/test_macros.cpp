@@ -245,6 +245,31 @@ TEST(Speed, DownloadFromLocalServer) {
     EXPECT_TRUE(none.Speeds.empty());
 }
 
+// A 1 s upload test used to give each request a 0 s window and report 0 bytes.
+TEST(Speed, OneSecondUploadSendsData) {
+    TestServer srv([](net::Stream& s) {
+        testsupport::read_http_head(s);
+        auto dl = net::after_ms(6000);
+        char buf[64 * 1024];
+        try {
+            while (s.read_some(buf, sizeof buf, dl) > 0) {
+            }
+        } catch (...) {
+        }
+        try {
+            s.write_all(std::string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), net::after_ms(1000));
+        } catch (...) {
+        }
+    });
+    macros::SpeedResult out;
+    auto p = vendors::build("Local", "local", "");
+    const std::string url = "http://127.0.0.1:" + std::to_string(srv.port()) + "/__up";
+    macros::speed::upload(out, p, url, 1, 2, 0);
+    ASSERT_EQ(out.Speeds.size(), 1u);
+    EXPECT_GT(out.TotalSize, 0u);
+    EXPECT_GT(out.AvgSpeed, 0u);
+}
+
 TEST(Stun, EncodeDecode) {
     std::string txid(12, 'a');
     auto req = macros::stun::build_binding_request(txid, 0x06);
