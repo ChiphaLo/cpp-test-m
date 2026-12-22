@@ -1,4 +1,5 @@
 // SPEED / USPEED macros (service/macros/speed).
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <future>
@@ -117,7 +118,11 @@ void upload_thread(Worker& w, std::string url, vendors::VendorPtr p, std::int64_
     const std::string pattern(256 * 1024, '0');
     for (int i = 0; i < 100; ++i) {
         if (w.cancelled || Clock::now() >= deadline) break;
-        auto reqDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(duration_s / 2));
+        // Each request lasts half the test. Upstream counts this in whole seconds
+        // (timeoutSeconds/2), which is 0 for a 1 s test, so every request ended at
+        // once and the result was 0 bytes; count in milliseconds instead.
+        auto reqDeadline =
+            std::min(deadline, Clock::now() + std::chrono::milliseconds(std::max<std::int64_t>(duration_s * 500, 500)));
         net::HttpRequest req;
         req.method = "POST";
         req.url = url;

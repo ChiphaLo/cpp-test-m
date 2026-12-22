@@ -33,7 +33,7 @@
 | `crypto/tls` | `src/net/tls.{hpp,cpp}` | OpenSSL；系统根证书 + 内嵌 `ca-certificates.crt` |
 | `net/http` 客户端 | `src/net/http.{hpp,cpp}` | 重定向、chunked、gzip 透明解压、cookie |
 | `net/url` | `src/net/url.{hpp,cpp}` | |
-| `utils/dns.go`, `utils/mihomo_dns.go` | `src/net/dns.{hpp,cpp}` | 自定义 DNS 服务器查询；`mihomo://` 改写未移植 |
+| `utils/dns.go`, `utils/mihomo_dns.go` | `src/net/dns.{hpp,cpp}` | 自定义 DNS 服务器查询；`mihomo://<base64 YAML>` 按其中的 hosts/nameserver 解析并改写节点地址（见 `src/vendors/clash.cpp`） |
 
 ## Vendor 与代理
 

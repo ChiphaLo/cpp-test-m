@@ -1,5 +1,19 @@
 // miaospeed command line (main.go, cli*.go).
 #include <pthread.h>
+#include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define MS_WITH_LSAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MS_WITH_LSAN 1
+#endif
+#endif
+#ifdef MS_WITH_LSAN
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <signal.h>
 
 #include <algorithm>
@@ -304,6 +318,10 @@ int run_server(const std::vector<std::string>& args) {
     if (server) server->stop();
     service::cleanup_server();
     std::fflush(stdout);
+#ifdef MS_WITH_LSAN
+    // _Exit skips LeakSanitizer's exit-time check; run it here in ASan builds.
+    __lsan_do_leak_check();
+#endif
     std::_Exit(0);  // tasks may still be blocked on the network
 }
 
@@ -428,6 +446,12 @@ int run_default(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+    // Every test runs on its own threads, and glibc gives threads their own arenas
+    // that keep freed memory: RSS then grows run after run although little is in
+    // use. Two arenas keep it flat (MALLOC_ARENA_MAX overrides).
+    if (std::getenv("MALLOC_ARENA_MAX") == nullptr) mallopt(M_ARENA_MAX, 2);
+#endif
     g_cmd = std::filesystem::path(argv[0]).filename().string();
     std::vector<std::string> args(argv + 1, argv + argc);
     if (!args.empty()) {

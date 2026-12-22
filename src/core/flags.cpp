@@ -26,7 +26,7 @@ void FlagSet::bool_var(bool& target, const std::string& name, bool def, const st
                             return true;
                         }
                         return false;
-                    }};
+                    }, ""};  // a bool flag shows no type in the usage
 }
 
 void FlagSet::uint_var(std::uint64_t& target, const std::string& name, std::uint64_t def, const std::string& usage) {
