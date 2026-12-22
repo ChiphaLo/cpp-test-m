@@ -1,5 +1,9 @@
 // miaospeed command line (main.go, cli*.go).
 #include <pthread.h>
+#include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <signal.h>
 
 #include <algorithm>
@@ -428,6 +432,12 @@ int run_default(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+    // Every test runs on its own threads, and glibc gives threads their own arenas
+    // that keep freed memory: RSS then grows run after run although little is in
+    // use. Two arenas keep it flat (MALLOC_ARENA_MAX overrides).
+    if (std::getenv("MALLOC_ARENA_MAX") == nullptr) mallopt(M_ARENA_MAX, 2);
+#endif
     g_cmd = std::filesystem::path(argv[0]).filename().string();
     std::vector<std::string> args(argv + 1, argv + argc);
     if (!args.empty()) {
